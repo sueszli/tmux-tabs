@@ -232,21 +232,20 @@ tabs_agent_hook() {
 
 resize() (
     # resync terminal size after ssh misses a resize
-    tty=$(tmux display -p -t "${TMUX_PANE:-}" '#{client_tty}') || exit 1
-    [ -e "$tty" ] || exit 1
+    tty=$1
+    [ -w "$tty" ] || exit 1
 
     # serialize terminal size queries
     lock=${TMPDIR:-/tmp}/tabs-resize-$(id -u).lock
     mkdir "$lock" 2>/dev/null || exit 0
     trap 'rmdir "$lock" 2>/dev/null' EXIT INT TERM
 
+    # the popup has focus, so the terminal reply arrives on its tty
     exec </dev/tty
     saved=$(stty -g) || exit 1
     stty raw -echo
-
-    # query terminal size through tmux
-    printf '\033Ptmux;\033\033[18t\033\134' >/dev/tty
-    IFS= read -r -d t -t 3.0 reply
+    printf '\033[18t' >"$tty"
+    IFS= read -r -d t -t 1.0 reply
     stty "$saved"
 
     rows=${reply#*'[8;'}
@@ -255,7 +254,6 @@ resize() (
     case $rows$cols in *[!0-9]* | '') exit 1 ;; esac
 
     stty -F "$tty" columns "$cols" rows "$rows" 2>/dev/null || stty -f "$tty" columns "$cols" rows "$rows" 2>/dev/null || exit 1
-    tmux refresh-client
     exit 0
 )
 
@@ -304,8 +302,8 @@ bind -n C-f next-window
 bind -n C-b previous-window
 
 # redraw after opening or switching tabs
-set-hook -g after-select-window "run-shell -b \"BASH_ENV=@TABS_SELF@ bash -c '\''render #{pane_id}'\''\""
-set-hook -g after-new-window "run-shell -b \"BASH_ENV=@TABS_SELF@ bash -c '\''render #{pane_id}'\''\""'
+set-hook -g after-select-window "run-shell -b \"BASH_ENV=@TABS_SELF@ bash -c '\''render #{pane_id} #{client_tty}'\''\""
+set-hook -g after-new-window "run-shell -b \"BASH_ENV=@TABS_SELF@ bash -c '\''render #{pane_id} #{client_tty}'\''\""'
 
 tmux_config() {
     local self
@@ -315,7 +313,7 @@ tmux_config() {
 
 render() {
     # reload config, correct shell size and redraw tab labels
-    local pane=$1 pane_cmd file
+    local pane=$1 tty=${2:-} pane_cmd file
 
     file=$(mktemp "${TMPDIR:-/tmp}/tabs-conf.XXXXXX") || return 1
     tmux_config >"$file"
@@ -326,10 +324,11 @@ render() {
     rm -f "$file"
     tabs_agent_hook refresh >/dev/null
 
-    # query terminal size only from a shell
+    # query terminal size only from a shell, in a popup so nothing is typed into the pane
     pane_cmd=$(tmux -L tabs display-message -p -t "$pane" '#{pane_current_command}') || return 0
     case $pane_cmd in
-        *sh) tmux -L tabs send-keys -t "$pane" " env BASH_ENV=${BASH_SOURCE[0]} bash -c resize >/dev/null 2>&1; clear" Enter ;;
+        *sh) [ -z "$tty" ] || tmux -L tabs display-popup -c "$tty" -B -w 1 -h 1 -x 0 -y 0 -E \
+            "BASH_ENV=$(printf %q "${BASH_SOURCE[0]}") bash -c 'resize \"\$1\"' resize $(printf %q "$tty")" ;;
     esac
 
     tmux -L tabs refresh-client
