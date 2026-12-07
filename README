@@ -36,3 +36,7 @@ works on mac and linux with bash, curl and tmux 3.0 or newer.
 make sure `~/.local/bin` is on your path, then run `tabs`.
 to use `tabs` when you type `tmux`, add `alias tmux=tabs` to your shell config.
 `command tmux` still runs the real tmux.
+
+on a slurm cluster, list your login nodes in `~/.config/tabs/login-nodes`.
+`tabs` then reattaches to your session on any of them, even from a job.
+without one, it starts on the fastest node. this needs ssh keys between nodes.
