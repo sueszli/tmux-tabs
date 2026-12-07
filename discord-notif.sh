@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
+
 #
-# get agent notifications on discord.
+# agent notifications on discord.
 #
 # to get your webhook from discord:
 #
