@@ -359,6 +359,12 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
             tabs_sync_rules "$@"
             exit $?
         fi
+        slurm=$HOME/.local/share/tmux-tabs/slurm.sh
+        if command -v sbatch >/dev/null && [ -f "$slurm" ]; then
+            # shellcheck source=slurm.sh
+            . "$slurm"
+            tabs_slurm
+        fi
         exec tmux -L tabs -f <(tmux_config) new-session -A -s tabs
     fi
     real=''

@@ -24,6 +24,7 @@ case $url in
     */guardrails.sh)
         [ "${TABS_TEST_FAIL_DOWNLOAD:-0}" = 0 ] || exit 1
         cp "$TABS_TEST_REPO/guardrails.sh" "$4" ;;
+    */slurm.sh) cp "$TABS_TEST_REPO/slurm.sh" "$4" ;;
     */install.sh) while IFS= read -r line; do printf '%s\n' "$line"; done < "$TABS_TEST_REPO/install.sh" ;;
     *) exit 1 ;;
 esac

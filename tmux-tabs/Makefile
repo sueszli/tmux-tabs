@@ -4,6 +4,7 @@ precommit:
 	shfmt -ln bash -i 4 -ci -w *.sh tests/*.sh
 	shellcheck -x *.sh tests/*.sh
 	bash tests/tabs.sh
+	bash tests/slurm.sh
 	bash tests/shared-rules.sh
 	bash tests/install-guardrails.sh
 
