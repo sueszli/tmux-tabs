@@ -37,5 +37,6 @@ make sure `~/.local/bin` is on your path, then run `tabs`.
 to use `tabs` when you type `tmux`, add `alias tmux=tabs` to your shell config.
 `command tmux` still runs the real tmux.
 
-to follow one session across hosts with ssh keys between them, list them in `~/.config/tabs/hosts`.
-`tabs` then reattaches to a server on any of them, else starts on the fastest.
+on a slurm cluster, list your login nodes in `~/.config/tabs/login-nodes`.
+`tabs` then reattaches to your session on any of them, even from a job.
+without one, it starts on the fastest node. this needs ssh keys between nodes.

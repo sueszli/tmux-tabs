@@ -5,11 +5,9 @@ sandbox=$(mktemp -d)
 trap 'rm -rf "$sandbox"' EXIT
 export HOME=$sandbox/home TMPDIR=$sandbox PI_CODING_AGENT_DIR=$sandbox/home/.pi/agent
 export TMUX=/tmp/test/tabs,123,0 TMUX_PANE=%7 TMUX_CALLS=$sandbox/tmux-calls TMUX_STATES=idle
-export SSH_CALLS=$sandbox/ssh-calls TABS_TEST_CONFIG=$sandbox/tmux-config
-unset BASH_ENV TMUX_PANE_VALID TABS_HOSTS TABS_HOP SLURM_JOB_ID
+unset BASH_ENV TMUX_PANE_VALID
 mkdir -p "$HOME" "$sandbox/bin"
 : >"$TMUX_CALLS"
-: >"$SSH_CALLS"
 cat >"$sandbox/bin/tmux" <<'MOCK'
 #!/usr/bin/env bash
 # a path-level stub also catches tmux calls made from subshells
@@ -27,8 +25,6 @@ case ${1:-} in
     list-windows) printf '@1\n' ;;
     list-panes) printf '%s\n' "$TMUX_STATES" ;;
     set-option | refresh-client) ;;
-    has-session) exit "${TMUX_HAS_SESSION:-1}" ;;
-    -f) cat "$2" >"$TABS_TEST_CONFIG" ;;
     *)
         printf 'unexpected tmux command: %s\n' "$*" >&2
         exit 1
@@ -195,104 +191,5 @@ out=$(tabs_agent_hook refresh 2>&1)
 [ "$out" = '{}' ]
 grep -Fxq -- '-L tabs set-option -g status-style bg=colour236,fg=colour245' "$TMUX_CALLS"
 grep -Fxq -- '-L tabs list-windows -a -F #{window_id}' "$TMUX_CALLS"
-
-# host list parsing
-[ "$(TABS_HOSTS='a.test,b.test  c.test' tabs_hosts)" = $'a.test\nb.test\nc.test' ]
-[ "$(TABS_HOSTS='*' tabs_hosts)" = '*' ]
-[ -z "$(tabs_hosts)" ]
-mkdir -p "$HOME/.config/tabs"
-printf 'a.test, b.test # old\n# c.test\nd.test\r\n' >"$HOME/.config/tabs/hosts"
-[ "$(tabs_hosts)" = $'a.test\nb.test\nd.test' ]
-[ -z "$(TABS_HOSTS='' tabs_hosts)" ]
-rm "$HOME/.config/tabs/hosts"
-
-# entry point with stubs only
-mkdir -p "$sandbox/sys"
-for tool in bash cat dirname basename mktemp mkdir rm sleep hostname id; do
-    ln -s "$(type -P "$tool")" "$sandbox/sys/$tool"
-done
-cat >"$sandbox/bin/ssh" <<'MOCK'
-#!/usr/bin/env bash
-printf '%s\n' "$*" >>"$SSH_CALLS"
-[ "$1" != -t ] || exit 0
-while [ "$1" != -- ]; do shift; done
-case " ${SSH_LIVE:-} " in *" $2 "*) printf 'banner\nlive\n' && exit 0 ;; esac
-for pair in ${SSH_SPEED:-}; do
-    [ "${pair%=*}" != "$2" ] || {
-        printf 'banner\n%s\n' "${pair#*=}"
-        exit 0
-    }
-done
-exit 1
-MOCK
-cat >"$sandbox/bin/loginctl" <<'MOCK'
-#!/usr/bin/env bash
-printf '%s\n' "${TABS_TEST_LINGER:-no}"
-MOCK
-cat >"$sandbox/bin/systemd-run" <<'MOCK'
-#!/usr/bin/env bash
-[ "${!#}" != true ] || exit "${TABS_TEST_SCOPE:-0}"
-printf 'systemd-run %s\n' "$*" >>"$TMUX_CALLS"
-shift 3
-exec "$@"
-MOCK
-chmod +x "$sandbox/bin/ssh" "$sandbox/bin/loginctl" "$sandbox/bin/systemd-run"
-run_tabs() {
-    : >"$TMUX_CALLS"
-    : >"$SSH_CALLS"
-    rm -f "$TABS_TEST_CONFIG"
-    PATH=$sandbox/bin:$sandbox/sys "$repo/tmux-tabs.sh" 2>"$sandbox/stderr"
-}
-local_start() {
-    [[ $(tail -n 1 "$TMUX_CALLS") == '-L tabs -f /dev/fd/'*' new-session -A -s tabs' ]]
-    if grep -q -- '^-t ' "$SSH_CALLS"; then exit 1; fi
-}
-no_scope() {
-    if grep -q systemd-run "$TMUX_CALLS"; then exit 1; fi
-}
-
-# no host list: same command and config, no ssh
-self=$repo/tmux-tabs.sh
-run_tabs
-local_start
-no_scope
-[ ! -s "$SSH_CALLS" ]
-cmp "$TABS_TEST_CONFIG" <(printf '%s\n' "${TABS_TMUX_CONFIG//@TABS_SELF@/$self}")
-
-# a live server beats a faster host
-TABS_HOSTS='a.test b.test' SSH_LIVE=b.test SSH_SPEED='a.test=0.100' run_tabs
-grep -q -- '^-nT -o BatchMode=yes -o ConnectTimeout=5 -- a.test bash -lc .*has-session' "$SSH_CALLS"
-[[ $(tail -n 1 "$SSH_CALLS") == '-t -- b.test bash -lc '*'TABS_HOP=0'*'tmux-tabs.sh' ]]
-grep -Fxq 'tabs: reconnecting on b.test' "$sandbox/stderr"
-
-# else the fastest host, skipping failures
-TABS_HOSTS='a.test b.test c.test' SSH_SPEED='a.test=1.300 b.test=0,900' run_tabs
-[[ $(tail -n 1 "$SSH_CALLS") == '-t -- b.test '* ]]
-grep -Fxq 'tabs: starting on b.test' "$sandbox/stderr"
-[ "$(grep -c -- '^-nT' "$SSH_CALLS")" = 3 ]
-
-# local start: no answer, local fastest, TABS_HOP=0 or a local server
-host=$(hostname -s)
-TABS_HOSTS='a.test b.test' run_tabs
-local_start
-TABS_HOSTS="a.test $host.test" SSH_SPEED="a.test=0.300 $host.test=0.100" run_tabs
-local_start
-TABS_HOSTS=a.test TABS_HOP=0 SSH_LIVE=a.test run_tabs
-local_start
-[ ! -s "$SSH_CALLS" ]
-TABS_HOSTS=a.test TMUX_HAS_SESSION=0 SSH_LIVE=a.test run_tabs
-local_start
-[ ! -s "$SSH_CALLS" ]
-
-# user scope only with lingering, outside slurm and when systemd-run works
-TABS_TEST_LINGER=yes run_tabs
-grep -q '^systemd-run --scope --user --quiet tmux -L tabs -f /dev/fd/[0-9]* new-session -A -s tabs$' "$TMUX_CALLS"
-TABS_TEST_LINGER=yes SLURM_JOB_ID=1 run_tabs
-no_scope
-TABS_TEST_LINGER=yes TMUX_HAS_SESSION=0 run_tabs
-no_scope
-TABS_TEST_LINGER=yes TABS_TEST_SCOPE=1 run_tabs
-no_scope
-local_start
 
 printf 'tabs tests passed\n'
