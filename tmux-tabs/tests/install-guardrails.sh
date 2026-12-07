@@ -43,8 +43,8 @@ for file in "$CLAUDE_CONFIG_DIR/CLAUDE.md" "$CODEX_HOME/AGENTS.md" "$PI_CODING_A
     grep -q 'An explicit request IS authorization' "$file"
 done
 [ -f "$HOME/.local/share/tmux-tabs/guardrails.sh" ]
-grep -qx 'https://raw.githubusercontent.com/sueszli/tmux-tabs/1111111111111111111111111111111111111111/tmux-tabs.sh' "$TABS_TEST_LOG"
-grep -qx 'https://raw.githubusercontent.com/sueszli/tmux-tabs/1111111111111111111111111111111111111111/guardrails.sh' "$TABS_TEST_LOG"
+grep -qx 'https://raw.githubusercontent.com/sueszli/tmux-tabs/1111111111111111111111111111111111111111/tmux-tabs/tmux-tabs.sh' "$TABS_TEST_LOG"
+grep -qx 'https://raw.githubusercontent.com/sueszli/tmux-tabs/1111111111111111111111111111111111111111/tmux-tabs/guardrails.sh' "$TABS_TEST_LOG"
 
 # updates migrate rules and preserve other instructions
 printf '<!-- BEGIN USER GIT APPROVAL RULES -->\nOld rules\n<!-- END USER GIT APPROVAL RULES -->\nKeep Claude instructions\n' >"$CLAUDE_CONFIG_DIR/CLAUDE.md"
