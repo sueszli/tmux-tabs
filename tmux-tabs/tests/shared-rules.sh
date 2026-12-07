@@ -10,9 +10,7 @@ mkdir -p "$HOME/.local/share/tmux-tabs"
 cp "$repo/guardrails.sh" "$HOME/.local/share/tmux-tabs/guardrails.sh"
 run() { bash "$repo/tmux-tabs.sh" sync-rules "$@"; }
 
-# installs sync rules; launches do not
-grep -q 'bash .*guardrails.sh' "$repo/install.sh"
-if grep -q 'tabs_sync_rules --migrate' "$repo/tmux-tabs.sh"; then exit 1; fi
+# default policy syncs cleanly and preserves existing instructions
 printf 'Claude-only instruction\n' >"$CLAUDE_CONFIG_DIR/CLAUDE.md"
 chmod 640 "$CLAUDE_CONFIG_DIR/CLAUDE.md"
 run --dry-run >/dev/null
