@@ -1,17 +1,13 @@
-.PHONY: tests
-tests: ## run the bash tests
-	bash tests/bootstrap.sh
-	.tools/bats-core/bin/bats tests
-	bash tests/shared-rules.sh
-	bash tests/install-guardrails.sh
-
 .PHONY: precommit
-precommit: ## format, lint and test
+precommit:
 	$(MAKE) precommit-hook
 	shfmt -ln bash -i 4 -ci -w *.sh tests/*.sh
 	shfmt -ln bats -i 4 -ci -w tests/*.bats
 	shellcheck -x *.sh tests/*.sh tests/*.bats
-	$(MAKE) tests
+	bash tests/bootstrap.sh
+	.tools/bats-core/bin/bats tests
+	bash tests/shared-rules.sh
+	bash tests/install-guardrails.sh
 
 .PHONY: precommit-hook
 precommit-hook:
