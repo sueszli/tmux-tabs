@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # install pinned test tools locally; no sudo or global packages required
 set -euo pipefail
+# git hooks export these, which would point git -C at this repo
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 command -v git >/dev/null || {
