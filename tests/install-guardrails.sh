@@ -23,8 +23,8 @@ case $url in
     */tmux-tabs.sh) printf 'tabs_install_hooks() { :; }\n' > "$4" ;;
     */guardrails.sh)
         [ "${TABS_TEST_FAIL_DOWNLOAD:-0}" = 0 ] || exit 1
-        cp "$TABS_TEST_REPO/guardrails.sh" "$4" ;;
-    */install.sh) while IFS= read -r line; do printf '%s\n' "$line"; done < "$TABS_TEST_REPO/install.sh" ;;
+        cp "$TABS_TEST_REPO/tmux-tabs/guardrails.sh" "$4" ;;
+    */install.sh) while IFS= read -r line; do printf '%s\n' "$line"; done < "$TABS_TEST_REPO/tmux-tabs/install.sh" ;;
     *) exit 1 ;;
 esac
 MOCK
@@ -34,7 +34,7 @@ printf '#!/usr/bin/env bash\nexit 99\n' >"$HOME/.local/bin/codex"
 chmod +x "$HOME/.local/bin/codex"
 
 # every install sets up all three harnesses
-bash "$repo/install.sh"
+bash "$repo/tmux-tabs/install.sh"
 cmp "$ZDOTDIR/.zshrc.before-tabs" <(printf 'export KEEP_ME=1\n')
 grep -q '^alias codex=' "$ZDOTDIR/.zshrc"
 cmp "$HOME/.local/bin/codex" <(printf '#!/usr/bin/env bash\nexit 99\n')
@@ -48,23 +48,23 @@ grep -qx 'https://raw.githubusercontent.com/sueszli/tmux-tabs/111111111111111111
 
 # updates refresh rules and preserve other instructions
 printf '<!-- BEGIN TMUX-TABS SHARED RULES -->\nStale rules\n<!-- END TMUX-TABS SHARED RULES -->\nKeep Codex instructions\n' >"$CODEX_HOME/AGENTS.md"
-bash "$repo/update.sh"
+bash "$repo/tmux-tabs/update.sh"
 cmp "$sandbox/zshrc" "$ZDOTDIR/.zshrc"
 grep -q 'Keep Codex instructions' "$CODEX_HOME/AGENTS.md"
 grep -q 'An explicit request IS authorization' "$CODEX_HOME/AGENTS.md"
 if grep -q 'Stale rules' "$CODEX_HOME/AGENTS.md"; then exit 1; fi
 cp "$CODEX_HOME/AGENTS.md" "$sandbox/updated"
-bash "$repo/update.sh"
+bash "$repo/tmux-tabs/update.sh"
 cmp "$sandbox/updated" "$CODEX_HOME/AGENTS.md"
 # failed downloads leave installed files intact
 cp "$HOME/.local/bin/tabs" "$sandbox/tabs"
 cp "$HOME/.local/share/tmux-tabs/guardrails.sh" "$sandbox/module"
-if TABS_TEST_FAIL_DOWNLOAD=1 bash "$repo/install.sh" 2>/dev/null; then exit 1; fi
+if TABS_TEST_FAIL_DOWNLOAD=1 bash "$repo/tmux-tabs/install.sh" 2>/dev/null; then exit 1; fi
 cmp "$sandbox/tabs" "$HOME/.local/bin/tabs"
 cmp "$sandbox/module" "$HOME/.local/share/tmux-tabs/guardrails.sh"
 cmp "$sandbox/updated" "$CODEX_HOME/AGENTS.md"
-if TABS_REVISION=invalid bash "$repo/install.sh" 2>/dev/null; then exit 1; fi
-SHELL=/bin/bash bash "$repo/install.sh"
+if TABS_REVISION=invalid bash "$repo/tmux-tabs/install.sh" 2>/dev/null; then exit 1; fi
+SHELL=/bin/bash bash "$repo/tmux-tabs/install.sh"
 grep -q '^alias codex=' "$HOME/.profile"
 printf '#!/usr/bin/env bash\nexit 99\n' >"$sandbox/bin/codex"
 chmod +x "$sandbox/bin/codex"

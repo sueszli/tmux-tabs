@@ -11,7 +11,7 @@
 #
 # install with it, from a clone or a download of this file:
 #
-#     bash discord-notif.sh --install '<webhook url>'
+#     bash discord-notifs.sh --install '<webhook url>'
 #
 # then type /discord-notif in any claude code, codex or agy session to get
 # pinged.
@@ -55,7 +55,7 @@ notify() {
 setup() (
     # test and save the webhook <url>, then install this script, skill and hooks
     set -euo pipefail
-    local url=${1:?usage: discord-notif.sh --install <discord webhook url>} conf=${XDG_CONFIG_HOME:-$HOME/.config}/discord-notif/webhook bin=$HOME/.local/bin/discord-notif hooks skills
+    local url=${1:?usage: discord-notifs.sh --install <discord webhook url>} conf=${XDG_CONFIG_HOME:-$HOME/.config}/discord-notif/webhook bin=$HOME/.local/bin/discord-notif hooks skills
     # discord rejects sender names that contain discord
     send notif installed - <<<"url = \"$url\""
     mkdir -p "${conf%/*}" "${bin%/*}"
@@ -82,5 +82,5 @@ setup() (
 case ${1:-} in
     --notify) notify "$2" "$3" ;;
     --install) setup "${2:-}" ;;
-    *) printf 'usage: discord-notif.sh --install <discord webhook url>\n' >&2 && exit 1 ;;
+    *) printf 'usage: discord-notifs.sh --install <discord webhook url>\n' >&2 && exit 1 ;;
 esac

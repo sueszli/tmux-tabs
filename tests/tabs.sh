@@ -35,12 +35,12 @@ chmod +x "$sandbox/bin/tmux"
 export PATH=$sandbox/bin:$PATH
 
 # sourcing has no tmux or installation side effects
-out=$(bash -c 'source "$1"' bash "$repo/tmux-tabs.sh" 2>&1)
+out=$(bash -c 'source "$1"' bash "$repo/tmux-tabs/tmux-tabs.sh" 2>&1)
 [ -z "$out" ]
 [ ! -s "$TMUX_CALLS" ]
 [ ! -d "$HOME/.claude" ]
 
-source "$repo/tmux-tabs.sh"
+source "$repo/tmux-tabs/tmux-tabs.sh"
 install_json_hooks() {
     tabs_install_json_hooks "$HOME/settings.json" claude \
         '[["SessionStart","startup|resume","SessionStart"],["Stop",null,"Stop"]]' \
@@ -49,7 +49,7 @@ install_json_hooks() {
 
 # codex shim disables the daemon in tabs and preserves the pane environment
 mkdir -p "$HOME/.local/bin"
-ln -s "$repo/tmux-tabs.sh" "$HOME/.local/bin/codex"
+ln -s "$repo/tmux-tabs/tmux-tabs.sh" "$HOME/.local/bin/codex"
 cat >"$sandbox/bin/codex" <<'MOCK'
 #!/usr/bin/env bash
 printf '%s\n' "$TMUX_PANE" "$@"
@@ -108,14 +108,14 @@ out=$(tabs_install_hooks 2>&1)
 
 # pi extension paths expand a literal tilde from the environment
 # shellcheck disable=SC2088
-PI_CODING_AGENT_DIR='~/custom-agent' tabs_install_pi_hooks "$repo/tmux-tabs.sh"
+PI_CODING_AGENT_DIR='~/custom-agent' tabs_install_pi_hooks "$repo/tmux-tabs/tmux-tabs.sh"
 [ -f "$HOME/custom-agent/extensions/tmux-tabs.js" ]
 
 # pi extension installation backs up an existing extension and is idempotent
 printf '// original\n' >"$PI_CODING_AGENT_DIR/extensions/tmux-tabs.js"
-tabs_install_pi_hooks "$repo/tmux-tabs.sh"
+tabs_install_pi_hooks "$repo/tmux-tabs/tmux-tabs.sh"
 grep -Fxq '// original' "$PI_CODING_AGENT_DIR/extensions/tmux-tabs.js.before-tabs"
-out=$(tabs_install_pi_hooks "$repo/tmux-tabs.sh" 2>&1)
+out=$(tabs_install_pi_hooks "$repo/tmux-tabs/tmux-tabs.sh" 2>&1)
 [ -z "$out" ]
 
 # agent hooks do nothing outside the tabs server or without a pane
