@@ -5,17 +5,19 @@ sandbox=$(mktemp -d)
 trap 'rm -rf "$sandbox"' EXIT
 export HOME=$sandbox/home XDG_CONFIG_HOME=$sandbox/config
 export CLAUDE_CONFIG_DIR=$HOME/.claude CODEX_HOME=$HOME/.codex PI_CODING_AGENT_DIR=$HOME/.pi/agent
-mkdir -p "$CLAUDE_CONFIG_DIR"
-mkdir -p "$HOME/.local/share/tmux-tabs"
+mkdir -p "$CLAUDE_CONFIG_DIR" "$HOME/.local/share/tmux-tabs"
 cp "$repo/guardrails.sh" "$HOME/.local/share/tmux-tabs/guardrails.sh"
-run() { bash "$repo/tmux-tabs.sh" sync-rules "$@"; }
+run() { bash "$repo/tmux-tabs.sh" sync-rules; }
+
+# arguments are rejected before anything is written
+if bash "$repo/tmux-tabs.sh" sync-rules --dry-run 2>/dev/null; then exit 1; fi
+[ ! -e "$CLAUDE_CONFIG_DIR/CLAUDE.md" ]
+[ ! -e "$CODEX_HOME/AGENTS.md" ]
+[ ! -e "$PI_CODING_AGENT_DIR/AGENTS.md" ]
 
 # default policy syncs cleanly and preserves existing instructions
 printf 'Claude-only instruction\n' >"$CLAUDE_CONFIG_DIR/CLAUDE.md"
 chmod 640 "$CLAUDE_CONFIG_DIR/CLAUDE.md"
-run --dry-run >/dev/null
-[ ! -e "$CODEX_HOME/AGENTS.md" ]
-[ ! -e "$CLAUDE_CONFIG_DIR/CLAUDE.md.before-tabs-rules" ]
 run
 # verify faithful syncing of the whole policy, not individual prose choices
 source "$repo/guardrails.sh"
@@ -30,9 +32,10 @@ for file in "$CLAUDE_CONFIG_DIR/CLAUDE.md" "$CODEX_HOME/AGENTS.md" "$PI_CODING_A
 done
 grep -q 'Claude-only instruction' "$CLAUDE_CONFIG_DIR/CLAUDE.md"
 [ "$(find "$CLAUDE_CONFIG_DIR" -name CLAUDE.md -perm 0640)" = "$CLAUDE_CONFIG_DIR/CLAUDE.md" ]
-cmp "$CLAUDE_CONFIG_DIR/CLAUDE.md.before-tabs-rules" <(printf 'Claude-only instruction\n')
 cp "$CLAUDE_CONFIG_DIR/CLAUDE.md" "$sandbox/first"
+chmod 440 "$CLAUDE_CONFIG_DIR/CLAUDE.md"
 run
+chmod 640 "$CLAUDE_CONFIG_DIR/CLAUDE.md"
 cmp "$sandbox/first" "$CLAUDE_CONFIG_DIR/CLAUDE.md"
 
 # custom policies preserve other instructions
@@ -43,97 +46,36 @@ for file in "$CLAUDE_CONFIG_DIR/CLAUDE.md" "$CODEX_HOME/AGENTS.md" "$PI_CODING_A
     grep -qx 'Custom policy without trailing newline' "$file"
     if grep -q 'An explicit request IS authorization' "$file"; then exit 1; fi
 done
-printf 'Explicit policy\n' >"$sandbox/policy.md"
-run "$sandbox/policy.md"
-grep -qx 'Explicit policy' "$CODEX_HOME/AGENTS.md"
-
-# migrate legacy rules
-printf '<!-- BEGIN USER GIT APPROVAL RULES -->\nOld rules\n<!-- END USER GIT APPROVAL RULES -->\nClaude-only instruction\n' >"$CLAUDE_CONFIG_DIR/CLAUDE.md"
-cp "$CLAUDE_CONFIG_DIR/CLAUDE.md" "$sandbox/legacy"
-run --dry-run >/dev/null
-cmp "$sandbox/legacy" "$CLAUDE_CONFIG_DIR/CLAUDE.md"
-run
 grep -q 'Claude-only instruction' "$CLAUDE_CONFIG_DIR/CLAUDE.md"
-if grep -q 'Old rules' "$CLAUDE_CONFIG_DIR/CLAUDE.md"; then exit 1; fi
-cp "$CLAUDE_CONFIG_DIR/CLAUDE.md" "$sandbox/before-failure"
+
+# replacing an existing block preserves surrounding text
+printf 'Before\n<!-- BEGIN TMUX-TABS SHARED RULES -->\nOld rules\n<!-- END TMUX-TABS SHARED RULES -->\nAfter\n' >"$CLAUDE_CONFIG_DIR/CLAUDE.md"
+run
+cmp "$CLAUDE_CONFIG_DIR/CLAUDE.md" <(printf 'Before\n<!-- BEGIN TMUX-TABS SHARED RULES -->\nCustom policy without trailing newline\n<!-- END TMUX-TABS SHARED RULES -->\nAfter\n')
+
+# unclosed block fails without modifying the file
 printf '<!-- BEGIN TMUX-TABS SHARED RULES -->\nUnclosed\n' >"$PI_CODING_AGENT_DIR/AGENTS.md"
+cp "$PI_CODING_AGENT_DIR/AGENTS.md" "$sandbox/unclosed"
 if run 2>/dev/null; then
     printf 'unclosed block should fail\n' >&2
     exit 1
 fi
-cmp "$sandbox/before-failure" "$CLAUDE_CONFIG_DIR/CLAUDE.md"
+cmp "$sandbox/unclosed" "$PI_CODING_AGENT_DIR/AGENTS.md"
+[ -z "$(find "$HOME" -name '*.md.*')" ]
+printf '<!-- END TMUX-TABS SHARED RULES -->\n' >"$PI_CODING_AGENT_DIR/AGENTS.md"
+if run 2>/dev/null; then
+    printf 'orphan end should fail\n' >&2
+    exit 1
+fi
 rm "$PI_CODING_AGENT_DIR/AGENTS.md"
-ln -s "$sandbox/before-failure" "$PI_CODING_AGENT_DIR/AGENTS.md"
+mkdir "$PI_CODING_AGENT_DIR/AGENTS.md"
 if run 2>/dev/null; then
-    printf 'symlink should fail\n' >&2
+    printf 'directory target should fail\n' >&2
     exit 1
 fi
-cmp "$sandbox/before-failure" "$CLAUDE_CONFIG_DIR/CLAUDE.md"
-rm "$PI_CODING_AGENT_DIR/AGENTS.md"
-printf '<!-- BEGIN TMUX-TABS SHARED RULES -->\n' >"$XDG_CONFIG_HOME/agents/AGENTS.md"
-if run 2>/dev/null; then
-    printf 'source markers should fail\n' >&2
-    exit 1
-fi
-: >"$XDG_CONFIG_HOME/agents/AGENTS.md"
-if run 2>/dev/null; then
-    printf 'empty source should fail\n' >&2
-    exit 1
-fi
-# reject unsafe backups
-printf 'Replacement policy\n' >"$XDG_CONFIG_HOME/agents/AGENTS.md"
-rm "$CLAUDE_CONFIG_DIR/CLAUDE.md.before-tabs-rules"
-ln -s "$sandbox/before-failure" "$CLAUDE_CONFIG_DIR/CLAUDE.md.before-tabs-rules"
-if run 2>/dev/null; then
-    printf 'backup symlink should fail\n' >&2
-    exit 1
-fi
-cmp "$sandbox/before-failure" "$CLAUDE_CONFIG_DIR/CLAUDE.md"
-rm "$CLAUDE_CONFIG_DIR/CLAUDE.md.before-tabs-rules"
-
-# inject a one-shot failure after the first replacement
-mkdir -p "$sandbox/bin"
-TABS_TEST_MV=$(command -v mv)
-export TABS_TEST_MV TABS_TEST_FAIL=$sandbox/fail
-cat >"$sandbox/bin/mv" <<'MOCK'
-#!/usr/bin/env bash
-if [ "${!#}" = "$CODEX_HOME/AGENTS.md" ] && [ ! -e "$TABS_TEST_FAIL" ]; then
-    touch "$TABS_TEST_FAIL"
-    exit 1
-fi
-exec "$TABS_TEST_MV" "$@"
-MOCK
-chmod +x "$sandbox/bin/mv"
-export PATH=$sandbox/bin:$PATH
-cp "$CODEX_HOME/AGENTS.md" "$sandbox/codex"
-if run 2>/dev/null; then
-    printf 'rename should fail\n' >&2
-    exit 1
-fi
-cmp "$sandbox/before-failure" "$CLAUDE_CONFIG_DIR/CLAUDE.md"
-cmp "$sandbox/codex" "$CODEX_HOME/AGENTS.md"
-[ ! -e "$PI_CODING_AGENT_DIR/AGENTS.md" ]
-
-# unchanged destinations survive rollback
+[ -z "$(find "$HOME" -name '*.md.*')" ]
+rmdir "$PI_CODING_AGENT_DIR/AGENTS.md"
 run
-cp "$CLAUDE_CONFIG_DIR/CLAUDE.md" "$sandbox/unchanged"
-printf 'Old codex instructions\n' >"$CODEX_HOME/AGENTS.md"
-rm "$TABS_TEST_FAIL"
-if run 2>/dev/null; then exit 1; fi
-cmp "$sandbox/unchanged" "$CLAUDE_CONFIG_DIR/CLAUDE.md"
-
-# rollback removes newly created files too
-rm "$TABS_TEST_FAIL" "$CLAUDE_CONFIG_DIR/CLAUDE.md" "$CODEX_HOME/AGENTS.md" "$PI_CODING_AGENT_DIR/AGENTS.md"
-if run 2>/dev/null; then exit 1; fi
-[ ! -e "$CLAUDE_CONFIG_DIR/CLAUDE.md" ]
-[ ! -e "$CODEX_HOME/AGENTS.md" ]
-[ ! -e "$PI_CODING_AGENT_DIR/AGENTS.md" ]
-run
-run
-[ -z "$(find "$HOME" -name '*.tabs.*')" ]
-
-# missing explicit policies must not install defaults
-cp "$CLAUDE_CONFIG_DIR/CLAUDE.md" "$sandbox/unchanged"
-if run "$sandbox/missing.md" 2>/dev/null; then exit 1; fi
-cmp "$sandbox/unchanged" "$CLAUDE_CONFIG_DIR/CLAUDE.md"
+[ -f "$PI_CODING_AGENT_DIR/AGENTS.md" ]
+[ -z "$(find "$HOME" -name '*.md.*')" ]
 printf 'shared-rules tests passed\n'

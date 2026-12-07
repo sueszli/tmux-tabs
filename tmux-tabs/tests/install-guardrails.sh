@@ -46,26 +46,23 @@ done
 grep -qx 'https://raw.githubusercontent.com/sueszli/tmux-tabs/1111111111111111111111111111111111111111/tmux-tabs/tmux-tabs.sh' "$TABS_TEST_LOG"
 grep -qx 'https://raw.githubusercontent.com/sueszli/tmux-tabs/1111111111111111111111111111111111111111/tmux-tabs/guardrails.sh' "$TABS_TEST_LOG"
 
-# updates migrate rules and preserve other instructions
-printf '<!-- BEGIN USER GIT APPROVAL RULES -->\nOld rules\n<!-- END USER GIT APPROVAL RULES -->\nKeep Claude instructions\n' >"$CLAUDE_CONFIG_DIR/CLAUDE.md"
+# updates refresh rules and preserve other instructions
 printf '<!-- BEGIN TMUX-TABS SHARED RULES -->\nStale rules\n<!-- END TMUX-TABS SHARED RULES -->\nKeep Codex instructions\n' >"$CODEX_HOME/AGENTS.md"
 bash "$repo/update.sh"
 cmp "$sandbox/zshrc" "$ZDOTDIR/.zshrc"
-grep -q 'Keep Claude instructions' "$CLAUDE_CONFIG_DIR/CLAUDE.md"
 grep -q 'Keep Codex instructions' "$CODEX_HOME/AGENTS.md"
-if grep -q 'Old rules' "$CLAUDE_CONFIG_DIR/CLAUDE.md"; then exit 1; fi
+grep -q 'An explicit request IS authorization' "$CODEX_HOME/AGENTS.md"
 if grep -q 'Stale rules' "$CODEX_HOME/AGENTS.md"; then exit 1; fi
-grep -q 'Old rules' "$CLAUDE_CONFIG_DIR/CLAUDE.md.before-tabs-rules"
-cp "$CLAUDE_CONFIG_DIR/CLAUDE.md" "$sandbox/updated"
+cp "$CODEX_HOME/AGENTS.md" "$sandbox/updated"
 bash "$repo/update.sh"
-cmp "$sandbox/updated" "$CLAUDE_CONFIG_DIR/CLAUDE.md"
+cmp "$sandbox/updated" "$CODEX_HOME/AGENTS.md"
 # failed downloads leave installed files intact
 cp "$HOME/.local/bin/tabs" "$sandbox/tabs"
 cp "$HOME/.local/share/tmux-tabs/guardrails.sh" "$sandbox/module"
 if TABS_TEST_FAIL_DOWNLOAD=1 bash "$repo/install.sh" 2>/dev/null; then exit 1; fi
 cmp "$sandbox/tabs" "$HOME/.local/bin/tabs"
 cmp "$sandbox/module" "$HOME/.local/share/tmux-tabs/guardrails.sh"
-cmp "$sandbox/updated" "$CLAUDE_CONFIG_DIR/CLAUDE.md"
+cmp "$sandbox/updated" "$CODEX_HOME/AGENTS.md"
 if TABS_REVISION=invalid bash "$repo/install.sh" 2>/dev/null; then exit 1; fi
 SHELL=/bin/bash bash "$repo/install.sh"
 grep -q '^alias codex=' "$HOME/.profile"
