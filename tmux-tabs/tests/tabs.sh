@@ -196,7 +196,7 @@ out=$(tabs_agent_hook refresh 2>&1)
 grep -Fxq -- '-L tabs set-option -g status-style bg=colour236,fg=colour245' "$TMUX_CALLS"
 grep -Fxq -- '-L tabs list-windows -a -F #{window_id}' "$TMUX_CALLS"
 
-# hosts come from $TABS_HOSTS or the hosts file, split on whitespace and commas, without comments
+# host list parsing
 [ "$(TABS_HOSTS='a.test,b.test  c.test' tabs_hosts)" = $'a.test\nb.test\nc.test' ]
 [ "$(TABS_HOSTS='*' tabs_hosts)" = '*' ]
 [ -z "$(tabs_hosts)" ]
@@ -206,7 +206,7 @@ printf 'a.test, b.test # old\n# c.test\nd.test\r\n' >"$HOME/.config/tabs/hosts"
 [ -z "$(TABS_HOSTS='' tabs_hosts)" ]
 rm "$HOME/.config/tabs/hosts"
 
-# the entry point runs with stubs and basic tools only
+# entry point with stubs only
 mkdir -p "$sandbox/sys"
 for tool in bash cat dirname basename mktemp mkdir rm sleep hostname id; do
     ln -s "$(type -P "$tool")" "$sandbox/sys/$tool"
@@ -251,7 +251,7 @@ no_scope() {
     if grep -q systemd-run "$TMUX_CALLS"; then exit 1; fi
 }
 
-# without a host list tabs runs the same tmux command and config, without ssh
+# no host list: same command and config, no ssh
 self=$repo/tmux-tabs.sh
 run_tabs
 local_start
@@ -259,19 +259,19 @@ no_scope
 [ ! -s "$SSH_CALLS" ]
 cmp "$TABS_TEST_CONFIG" <(printf '%s\n' "${TABS_TMUX_CONFIG//@TABS_SELF@/$self}")
 
-# a live server on a listed host wins over a faster host and is reattached through a login shell
+# a live server beats a faster host
 TABS_HOSTS='a.test b.test' SSH_LIVE=b.test SSH_SPEED='a.test=0.100' run_tabs
 grep -q -- '^-nT -o BatchMode=yes -o ConnectTimeout=5 -- a.test bash -lc .*has-session' "$SSH_CALLS"
 [[ $(tail -n 1 "$SSH_CALLS") == '-t -- b.test bash -lc '*'TABS_HOP=0'*'tmux-tabs.sh' ]]
 grep -Fxq 'tabs: reconnecting on b.test' "$sandbox/stderr"
 
-# without a live server tabs starts on the fastest host and skips hosts that fail
+# else the fastest host, skipping failures
 TABS_HOSTS='a.test b.test c.test' SSH_SPEED='a.test=1.300 b.test=0,900' run_tabs
 [[ $(tail -n 1 "$SSH_CALLS") == '-t -- b.test '* ]]
 grep -Fxq 'tabs: starting on b.test' "$sandbox/stderr"
 [ "$(grep -c -- '^-nT' "$SSH_CALLS")" = 3 ]
 
-# tabs starts locally when no host answers, this host is fastest, TABS_HOP=0 or a local server exists
+# local start: no answer, local fastest, TABS_HOP=0 or a local server
 host=$(hostname -s)
 TABS_HOSTS='a.test b.test' run_tabs
 local_start
@@ -284,7 +284,7 @@ TABS_HOSTS=a.test TMUX_HAS_SESSION=0 SSH_LIVE=a.test run_tabs
 local_start
 [ ! -s "$SSH_CALLS" ]
 
-# a new server starts in a user scope only with lingering and outside a slurm job
+# user scope only with lingering, outside slurm and when systemd-run works
 TABS_TEST_LINGER=yes run_tabs
 grep -q '^systemd-run --scope --user --quiet tmux -L tabs -f /dev/fd/[0-9]* new-session -A -s tabs$' "$TMUX_CALLS"
 TABS_TEST_LINGER=yes SLURM_JOB_ID=1 run_tabs

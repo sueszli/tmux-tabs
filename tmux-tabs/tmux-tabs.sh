@@ -351,12 +351,11 @@ tabs_sync_rules() {
 # hosts
 #
 
-# prints "live" for a running tabs server, else the seconds a fixed checksum takes
-# one line without exit: %q then avoids $'...' quoting and bash -l skips ~/.bash_logout
+# "live", else seconds for a fixed cksum. one line without exit keeps %q plain and skips ~/.bash_logout
 TABS_PROBE='if tmux -L tabs has-session 2>/dev/null; then echo live; else LC_ALL=C TIMEFORMAT=%R; { time head -c 64000000 /dev/zero | cksum >/dev/null; } 2>&1; fi'
 
 tabs_hosts() {
-    # one host per line from $TABS_HOSTS (even if empty) or ~/.config/tabs/hosts
+    # hosts from $TABS_HOSTS or ~/.config/tabs/hosts, one per line
     local line hosts
     while IFS= read -r line; do
         IFS=$' \t\r,' read -ra hosts <<<"${line%%#*}"
@@ -365,7 +364,7 @@ tabs_hosts() {
 }
 
 tabs_probe() {
-    # print "host result" for each host that answers within 10 seconds
+    # "host result" for each host that answers within 10 s
     local cmd dir host i=0 pids=() watchdog out
     printf -v cmd 'bash -lc %q' "$TABS_PROBE"
     dir=$(mktemp -d "${TMPDIR:-/tmp}/tabs-hosts.XXXXXX") || return 1
@@ -374,14 +373,14 @@ tabs_probe() {
         pids+=("$!")
         i=$((i + 1))
     done
-    # ConnectTimeout does not bound a hanging remote command and macOS has no timeout(1)
+    # ConnectTimeout misses hung commands and macOS lacks timeout(1)
     (sleep 10 && kill "${pids[@]}") >/dev/null 2>&1 &
     watchdog=$!
     i=0
     for host in "$@"; do
         if wait "${pids[i]}" 2>/dev/null; then
             out=$(<"$dir/$i")
-            # login shells may print a banner before the result
+            # skip login banners
             printf '%s %s\n' "$host" "${out##*$'\n'}"
         fi
         i=$((i + 1))
@@ -392,7 +391,7 @@ tabs_probe() {
 }
 
 tabs_hop() {
-    # reattach to a server on a listed host, else start on the fastest one
+    # reattach on a listed host, else start on the fastest
     local hosts=() host result best='' min='' self cmd
     while IFS= read -r host; do
         hosts+=("$host")
@@ -416,7 +415,7 @@ tabs_hop() {
         printf 'tabs: starting on %s\n' "$best" >&2
     fi
     self=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")
-    # the login shell gives the remote command a PATH that contains tmux
+    # login shell for a PATH with tmux
     printf -v cmd 'bash -lc %q' "TABS_HOP=0 exec $(printf %q "$self")"
     exec ssh -t -- "$best" "$cmd"
 }
@@ -436,7 +435,7 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
         if ! tmux -L tabs has-session 2>/dev/null; then
             [ "${TABS_HOP:-}" = 0 ] || tabs_hop
             unset TABS_HOP
-            # with lingering the user manager outlives logout, so a scope in it keeps the server alive
+            # lingering keeps the user manager, and so this scope, alive after logout
             if [ -z "${SLURM_JOB_ID:-}" ] && [ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)" = yes ] &&
                 systemd-run --scope --user --quiet true 2>/dev/null; then
                 exec systemd-run --scope --user --quiet tmux -L tabs -f <(tmux_config) new-session -A -s tabs

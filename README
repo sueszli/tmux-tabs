@@ -37,6 +37,5 @@ make sure `~/.local/bin` is on your path, then run `tabs`.
 to use `tabs` when you type `tmux`, add `alias tmux=tabs` to your shell config.
 `command tmux` still runs the real tmux.
 
-to run tabs on several hosts, list them in `~/.config/tabs/hosts` (or `$TABS_HOSTS`), separated by spaces, commas
-or newlines, with `#` for comments. `tabs` then reconnects to a running server on any listed host, else starts on
-the fastest one. this needs ssh keys between the hosts. `TABS_HOP=0 tabs` skips it.
+to follow one session across hosts with ssh keys between them, list them in `~/.config/tabs/hosts`.
+`tabs` then reattaches to a server on any of them, else starts on the fastest.
