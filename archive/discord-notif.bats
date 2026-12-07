@@ -2,9 +2,9 @@
 
 setup() {
     PROJECT_ROOT=$(cd "$BATS_TEST_DIRNAME/.." && pwd)
-    SCRIPT=$PROJECT_ROOT/discord-notif.sh
-    load "$PROJECT_ROOT/.tools/bats-support/load.bash"
-    load "$PROJECT_ROOT/.tools/bats-assert/load.bash"
+    SCRIPT=$BATS_TEST_DIRNAME/discord-notif.sh
+    load "$PROJECT_ROOT/tmux-tabs/.tools/bats-support/load.bash"
+    load "$PROJECT_ROOT/tmux-tabs/.tools/bats-assert/load.bash"
     # odd characters in HOME test the hook command quoting
     export HOME="$BATS_TEST_TMPDIR/a b:c'd" CURL_CALLS="$BATS_TEST_TMPDIR/curl-calls"
     unset XDG_CONFIG_HOME STUB_SLEEP STUB_EXIT

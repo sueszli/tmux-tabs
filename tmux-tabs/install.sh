@@ -12,13 +12,14 @@ command -v jq >/dev/null
 # pin both downloads to one revision
 revision=${TABS_REVISION:-$(curl -fsSL https://api.github.com/repos/sueszli/tmux-tabs/commits/master | jq -er '.sha')}
 [[ $revision =~ ^[0-9a-f]{40}$ ]]
-base_url="https://raw.githubusercontent.com/sueszli/tmux-tabs/$revision"
+base_url="https://raw.githubusercontent.com/sueszli/tmux-tabs/$revision/tmux-tabs"
 mkdir -p "${target%/*}"
 tmp=$(mktemp "${target}.XXXXXX")
 module_dir="$HOME/.local/share/tmux-tabs"
 mkdir -p "$module_dir"
 module_tmp=$(mktemp "$module_dir/guardrails.XXXXXX")
-trap 'rm -f "$tmp" "$module_tmp"' EXIT
+slurm_tmp=$(mktemp "$module_dir/slurm.XXXXXX")
+trap 'rm -f "$tmp" "$module_tmp" "$slurm_tmp"' EXIT
 
 #
 # installation
@@ -26,10 +27,13 @@ trap 'rm -f "$tmp" "$module_tmp"' EXIT
 
 curl -fsSL "$base_url/tmux-tabs.sh" -o "$tmp"
 curl -fsSL "$base_url/guardrails.sh" -o "$module_tmp"
+curl -fsSL "$base_url/slurm.sh" -o "$slurm_tmp"
 bash -n "$tmp"
 bash -n "$module_tmp"
+bash -n "$slurm_tmp"
 chmod +x "$tmp"
 mv "$module_tmp" "$module_dir/guardrails.sh"
+mv "$slurm_tmp" "$module_dir/slurm.sh"
 if ! cmp -s "$tmp" "$target" || [ ! -x "$target" ]; then
     mv "$tmp" "$target"
 fi
