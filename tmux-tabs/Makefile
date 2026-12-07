@@ -2,10 +2,8 @@
 precommit:
 	$(MAKE) precommit-hook
 	shfmt -ln bash -i 4 -ci -w *.sh tests/*.sh
-	shfmt -ln bats -i 4 -ci -w tests/*.bats
-	shellcheck -x *.sh tests/*.sh tests/*.bats
-	bash tests/bootstrap.sh
-	.tools/bats-core/bin/bats tests
+	shellcheck -x *.sh tests/*.sh
+	bash tests/tabs.sh
 	bash tests/shared-rules.sh
 	bash tests/install-guardrails.sh
 

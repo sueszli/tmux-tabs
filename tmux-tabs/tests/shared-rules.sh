@@ -9,12 +9,13 @@ mkdir -p "$CLAUDE_CONFIG_DIR" "$HOME/.local/share/tmux-tabs"
 cp "$repo/guardrails.sh" "$HOME/.local/share/tmux-tabs/guardrails.sh"
 run() { bash "$repo/tmux-tabs.sh" sync-rules; }
 
-# installs sync rules
-grep -q 'bash .*guardrails.sh' "$repo/install.sh"
+# arguments are rejected before anything is written
 if bash "$repo/tmux-tabs.sh" sync-rules --dry-run 2>/dev/null; then exit 1; fi
 [ ! -e "$CLAUDE_CONFIG_DIR/CLAUDE.md" ]
 [ ! -e "$CODEX_HOME/AGENTS.md" ]
 [ ! -e "$PI_CODING_AGENT_DIR/AGENTS.md" ]
+
+# default policy syncs cleanly and preserves existing instructions
 printf 'Claude-only instruction\n' >"$CLAUDE_CONFIG_DIR/CLAUDE.md"
 chmod 640 "$CLAUDE_CONFIG_DIR/CLAUDE.md"
 run
