@@ -23,12 +23,12 @@ keys:
 
 install to `~/.local/bin/tabs`:
 
-    curl -fsSL https://raw.githubusercontent.com/sueszli/tmux-tabs/master/install.sh | bash
+    curl -fsSL https://raw.githubusercontent.com/sueszli/tmux-tabs/master/tmux-tabs/install.sh | bash
 
 
 update with:
 
-    curl -fsSL https://raw.githubusercontent.com/sueszli/tmux-tabs/master/update.sh | bash
+    curl -fsSL https://raw.githubusercontent.com/sueszli/tmux-tabs/master/tmux-tabs/update.sh | bash
 
 
 works on mac and linux with bash, curl and tmux 3.0 or newer.

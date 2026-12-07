@@ -19,14 +19,14 @@ tests: ## run isolated bash tests (run make deps first)
 .PHONY: fmt
 fmt: ## format bash files in place
 	@command -v shfmt >/dev/null || { printf 'shfmt required\n' >&2; exit 1; }
-	shfmt -ln bash -i 4 -ci -w tmux-tabs.sh guardrails.sh discord-notif.sh install.sh update.sh $(wildcard tests/*.sh)
+	shfmt -ln bash -i 4 -ci -w tmux-tabs.sh guardrails.sh install.sh update.sh $(wildcard tests/*.sh)
 	shfmt -ln bats -i 4 -ci -w $(wildcard tests/*.bats)
 
 .PHONY: lint
 lint: ## run shellcheck and syntax checks
 	@command -v shellcheck >/dev/null || { printf 'ShellCheck required\n' >&2; exit 1; }
-	@for file in tmux-tabs.sh guardrails.sh discord-notif.sh install.sh update.sh $(wildcard tests/*.sh); do bash -n "$$file" || exit; done
-	shellcheck -x tmux-tabs.sh guardrails.sh discord-notif.sh install.sh update.sh $(wildcard tests/*.sh) $(wildcard tests/*.bats)
+	@for file in tmux-tabs.sh guardrails.sh install.sh update.sh $(wildcard tests/*.sh); do bash -n "$$file" || exit; done
+	shellcheck -x tmux-tabs.sh guardrails.sh install.sh update.sh $(wildcard tests/*.sh) $(wildcard tests/*.bats)
 
 .PHONY: precommit
 precommit: ## format files, then run lint checks
@@ -45,6 +45,6 @@ precommit-hook: ## install an optional local pre-commit hook
 		:; \
 	else \
 		mkdir -p "$$common_dir/hooks" && \
-		printf '#!/bin/sh\nexec make lint\n' > "$$hook" && \
+		printf '#!/bin/sh\nexec make -C tmux-tabs lint\n' > "$$hook" && \
 		chmod +x "$$hook"; \
 	fi
