@@ -6,11 +6,11 @@ trap 'rm -rf "$sandbox"' EXIT
 export HOME=$sandbox/home XDG_CONFIG_HOME=$sandbox/config
 export CLAUDE_CONFIG_DIR=$HOME/.claude CODEX_HOME=$HOME/.codex PI_CODING_AGENT_DIR=$HOME/.pi/agent
 mkdir -p "$CLAUDE_CONFIG_DIR" "$HOME/.local/share/tmux-tabs"
-cp "$repo/guardrails.sh" "$HOME/.local/share/tmux-tabs/guardrails.sh"
-run() { bash "$repo/tmux-tabs.sh" sync-rules; }
+cp "$repo/tmux-tabs/guardrails.sh" "$HOME/.local/share/tmux-tabs/guardrails.sh"
+run() { bash "$repo/tmux-tabs/tmux-tabs.sh" sync-rules; }
 
 # arguments are rejected before anything is written
-if bash "$repo/tmux-tabs.sh" sync-rules --dry-run 2>/dev/null; then exit 1; fi
+if bash "$repo/tmux-tabs/tmux-tabs.sh" sync-rules --dry-run 2>/dev/null; then exit 1; fi
 [ ! -e "$CLAUDE_CONFIG_DIR/CLAUDE.md" ]
 [ ! -e "$CODEX_HOME/AGENTS.md" ]
 [ ! -e "$PI_CODING_AGENT_DIR/AGENTS.md" ]
@@ -20,7 +20,7 @@ printf 'Claude-only instruction\n' >"$CLAUDE_CONFIG_DIR/CLAUDE.md"
 chmod 640 "$CLAUDE_CONFIG_DIR/CLAUDE.md"
 run
 # verify faithful syncing of the whole policy, not individual prose choices
-source "$repo/guardrails.sh"
+source "$repo/tmux-tabs/guardrails.sh"
 printf '%s\n' "$TABS_DEFAULT_POLICY" >"$sandbox/expected-policy"
 for file in "$CLAUDE_CONFIG_DIR/CLAUDE.md" "$CODEX_HOME/AGENTS.md" "$PI_CODING_AGENT_DIR/AGENTS.md"; do
     awk '

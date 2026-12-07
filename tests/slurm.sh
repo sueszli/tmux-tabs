@@ -6,7 +6,7 @@ trap 'rm -rf "$sandbox"' EXIT
 export HOME=$sandbox/home TMPDIR=$sandbox TMUX_CALLS=$sandbox/tmux-calls SSH_CALLS=$sandbox/ssh-calls
 unset BASH_ENV TMUX TABS_HOP SLURM_JOB_ID SLURM_SUBMIT_HOST
 mkdir -p "$HOME/.local/share/tmux-tabs" "$HOME/.config/tabs" "$sandbox/bin" "$sandbox/sys"
-cp "$repo/slurm.sh" "$HOME/.local/share/tmux-tabs/slurm.sh"
+cp "$repo/tmux-tabs/slurm.sh" "$HOME/.local/share/tmux-tabs/slurm.sh"
 nodes=$HOME/.config/tabs/login-nodes
 
 # only stubs and basic tools are on PATH
@@ -55,7 +55,7 @@ chmod +x "$sandbox/bin/"*
 run_tabs() {
     : >"$TMUX_CALLS"
     : >"$SSH_CALLS"
-    PATH=$sandbox/bin:$sandbox/sys "$repo/tmux-tabs.sh" 2>"$sandbox/stderr"
+    PATH=$sandbox/bin:$sandbox/sys "$repo/tmux-tabs/tmux-tabs.sh" 2>"$sandbox/stderr"
 }
 local_start() {
     [[ $(tail -n 1 "$TMUX_CALLS") == '-L tabs -f /dev/fd/'*' new-session -A -s tabs' ]]
@@ -66,7 +66,7 @@ no_scope() {
 }
 
 # the real probe reports a live server, else a time in seconds
-probe=$(BASH_ENV=$repo/slurm.sh bash -c 'printf "bash -lc %q" "$TABS_PROBE"')
+probe=$(BASH_ENV=$repo/tmux-tabs/slurm.sh bash -c 'printf "bash -lc %q" "$TABS_PROBE"')
 [ "$(PATH=$sandbox/bin:$PATH TMUX_HAS_SESSION=0 bash -c "$probe")" = live ]
 [[ $(PATH=$sandbox/bin:$PATH bash -c "$probe") =~ ^[0-9]+\.[0-9]+$ ]]
 
