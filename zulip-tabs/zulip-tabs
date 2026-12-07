@@ -1,0 +1,818 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["zulip"]
+# ///
+#
+# mirror tmux tabs into zulip topics so you can use them from your phone.
+#
+# setup:
+#
+# 1. create a zulip cloud organization at zulip.com/new
+# 2. go to settings > organization permissions > message editing
+#    and set it to allow editing any time
+# 3. under settings > personal > bots, add a generic bot
+# 4. download its zuliprc to ${XDG_CONFIG_HOME:-~/.config}/zulip-tabs/zuliprc
+#    and run: chmod 600 "${XDG_CONFIG_HOME:-$HOME/.config}/zulip-tabs/zuliprc"
+# 5. find your numeric user id under your profile
+# 6. write ${XDG_CONFIG_HOME:-~/.config}/zulip-tabs/config with mode 600:
+#    owner = <user id>
+#    chmod 600 "${XDG_CONFIG_HOME:-$HOME/.config}/zulip-tabs/config"
+
+from collections import deque
+import configparser
+from dataclasses import dataclass
+import logging
+import os
+from pathlib import Path
+import re
+import socket
+import stat
+import subprocess
+import sys
+import time
+from typing import Any
+import zulip
+
+TABS_SOCKET = "tabs"
+BOT_SOCKET = "zulip-tabs"
+BOT_SESSION = "bot"
+TMUX_TIMEOUT = 5.0
+POLL_INTERVAL = 2.0
+EDIT_INTERVAL = 3.0
+# zulip has no 5-minute channel rename quota like discord
+RENAME_INTERVAL = 30.0
+# zulip sorts topics by recent activity, so no reordering is performed
+RATE_WINDOW = 60.0
+# zulip cloud allows ~200 requests per minute; stay at or below 2 per second
+MAX_REQS_PER_MIN = 120
+SCREEN_LINES = 40
+LOG_LINES = 50
+# zulip allows 10000 chars, kept at 2000 so screens stay readable on a phone
+MAX_MSG_LEN = 2000
+# zulip enforces a 60-character limit on topic names
+MAX_TOPIC_LEN = 60
+WINDOW_FORMAT = "#{window_id}\t#{window_index}\t#{pane_id}\t#{pane_current_command}\t#{@tabs_agent}\t#{@tabs_state}"
+TOPIC_SEP = " \u00b7 "
+RESOLVED_PREFIX = "\u2714 "
+TOPIC_RE = re.compile(r"^.+ \u00b7 (@\d+)$")
+OK_REACTION = "check"
+FAIL_REACTION = "cross_mark"
+STATE_LABELS = {"feedback": "waiting for you", "working": "working", "idle": "idle"}
+ALLOWED_KEYS = frozenset({
+    "Enter", "Escape", "Tab", "BTab",
+    "Up", "Down", "Left", "Right",
+    "Space", "BSpace", "C-c", "C-d",
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+    "y", "n",
+})
+HELP_TEXT = "\n".join([
+    "!keys K1 K2 ... - send allowed tmux keys",
+    "!new - open a new tmux window",
+    "!close - close this tmux window",
+    "!help - show this help",
+])
+
+log = logging.getLogger("zulip-tabs")
+
+
+@dataclass(frozen=True)
+class Config:
+    zuliprc: Path
+    owner_id: int
+
+    def __repr__(self) -> str:
+        # keep config representation concise and free of secret credentials
+        return f"Config(zuliprc={str(self.zuliprc)!r}, owner_id={self.owner_id})"
+
+
+@dataclass(frozen=True)
+class Window:
+    window_id: str
+    index: int
+    pane_id: str
+    command: str
+    agent: str
+    state: str
+
+
+@dataclass
+class TabState:
+    window_id: str
+    topic: str
+    pane_id: str = ""
+    pending_topic: str | None = None
+    last_rename: float = -RENAME_INTERVAL
+    screen_msg_id: int | None = None
+    last_content: str = ""
+    last_edit: float = -EDIT_INTERVAL
+    last_state: str | None = None
+    screen_mentioned: bool = False
+    fresh_screen: bool = False
+
+
+def short_host() -> str:
+    # strip any domain suffix so stream names stay short
+    return socket.gethostname().split(".")[0]
+
+
+def config_dir() -> Path:
+    # honor xdg config home when set and non-empty
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg) if xdg else Path.home() / ".config"
+    return base / "zulip-tabs"
+
+
+def validate_config(cfg_dir: Path) -> Config:
+    # require zuliprc to exist with mode 0600 and valid api fields
+    zuliprc = cfg_dir / "zuliprc"
+    assert zuliprc.is_file(), f"missing zuliprc file: {zuliprc}"
+    rc_mode = stat.S_IMODE(zuliprc.stat().st_mode)
+    assert rc_mode == 0o600, f"zuliprc must have mode 0600, got {oct(rc_mode)}"
+    parser = configparser.ConfigParser()
+    parser.read(zuliprc, encoding="utf-8")
+    assert parser.has_section("api"), "zuliprc missing [api] section"
+    assert parser.get("api", "email", fallback="").strip(), "zuliprc missing email"
+    assert parser.get("api", "key", fallback="").strip(), "zuliprc missing key"
+    assert parser.get("api", "site", fallback="").strip(), "zuliprc missing site"
+
+    # require the config file to exist with mode 0600
+    cfg_path = cfg_dir / "config"
+    assert cfg_path.is_file(), f"missing config file: {cfg_path}"
+    cfg_mode = stat.S_IMODE(cfg_path.stat().st_mode)
+    assert cfg_mode == 0o600, f"config must have mode 0600, got {oct(cfg_mode)}"
+
+    # parse simple key = value lines while skipping blanks and comments
+    values: dict[str, str] = {}
+    for raw_line in cfg_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        assert "=" in line, f"invalid config line: {line}"
+        key, val = line.split("=", 1)
+        values[key.strip()] = val.strip()
+
+    # verify the owner key exists and parses as a numeric id
+    owner_raw = values.get("owner", "")
+    assert owner_raw.isdigit(), "config owner must be a numeric id"
+    return Config(zuliprc=zuliprc, owner_id=int(owner_raw))
+
+
+def topic_name(window: Window) -> str:
+    # normalize agent or command and keep the window id suffix intact
+    raw = window.agent or window.command or "shell"
+    clean = re.sub(r"[^a-z0-9-]+", "-", raw.lower()).strip("-") or "tab"
+    prefix = f"{window.index} "
+    suffix = f"{TOPIC_SEP}{window.window_id}"
+    room = MAX_TOPIC_LEN - len(prefix) - len(suffix)
+    assert room > 0, "topic suffix exceeds zulip topic length limit"
+    label = clean[:room].rstrip("-") or "tab"
+    return f"{prefix}{label}{suffix}"
+
+
+def parse_topic(topic: str | None) -> str | None:
+    # extract the stable tmux window id suffix, ignoring resolved topics
+    text = (topic or "").strip()
+    if text.startswith("\u2714"):
+        return None
+    match = TOPIC_RE.match(text)
+    return match.group(1) if match else None
+
+
+def validate_keys(keys: list[str]) -> list[str]:
+    # return any requested key names outside the tmux allowlist
+    return [k for k in keys if k not in ALLOWED_KEYS]
+
+
+def format_screen(window: Window, raw: str, mention_owner_id: int | None) -> str:
+    # strip trailing blank lines first, then keep the bottom lines
+    lines = raw.splitlines()
+    while lines and not lines[-1].strip():
+        lines.pop()
+    lines = [line.replace("```", "``\u200b`") for line in lines[-SCREEN_LINES:]]
+
+    # build the header line with state, agent, and zulip user-id mention
+    state_text = STATE_LABELS.get(window.state or "idle", window.state or "idle")
+    who = window.agent or "shell"
+    base = f"{state_text} \u00b7 {who}"
+    # zulip notifying mention by numeric user id uses @**|<id>**
+    header = f"@**|{mention_owner_id}** {base}" if mention_owner_id is not None else base
+
+    # accumulate lines from the bottom up to fit the message budget
+    prefix = f"{header}\n```\n"
+    suffix = "\n```"
+    budget = MAX_MSG_LEN - len(prefix) - len(suffix)
+    assert budget > 0, "screen header exceeds message limit"
+    kept: list[str] = []
+    used = 0
+    for line in reversed(lines):
+        extra = len(line) + (1 if kept else 0)
+        if used + extra > budget:
+            if not kept:
+                kept.append(line[-budget:])
+            break
+        kept.append(line)
+        used += extra
+
+    # assemble the final code block and assert the size bound
+    body = "\n".join(reversed(kept)) or " "
+    content = f"{prefix}{body}{suffix}"
+    assert len(content) <= MAX_MSG_LEN, "screen message exceeds message limit"
+    return content
+
+
+def is_edit_limit_error(res: dict[str, Any]) -> bool:
+    # detect zulip rejections caused by the org message-edit time limit
+    msg = str(res.get("msg", "")).lower()
+    code = str(res.get("code", "")).upper()
+    if "TIME_LIMIT" in code or "time limit" in msg:
+        return True
+    return ("edit" in msg and "time" in msg) or ("editing" in msg and "allow" in msg)
+
+
+def run_tmux(socket_name: str, *args: str, timeout: float = TMUX_TIMEOUT) -> tuple[int, str, str]:
+    # spawn tmux synchronously without a shell because zulip client is synchronous
+    try:
+        res = subprocess.run(
+            ["tmux", "-L", socket_name, *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return -1, "", "tmux timed out"
+
+    # return exit code and decoded stdout and stderr strings
+    return res.returncode, res.stdout, res.stderr
+
+
+def list_windows() -> list[Window] | None:
+    # query all windows on the tabs server in tab-separated format
+    rc, out, _ = run_tmux(TABS_SOCKET, "list-windows", "-F", WINDOW_FORMAT)
+    if rc != 0:
+        return None
+
+    # parse each window line and sort by current tmux index
+    windows: list[Window] = []
+    for line in out.splitlines():
+        if not line:
+            continue
+        parts = line.split("\t")
+        if len(parts) < 6:
+            continue
+        windows.append(Window(
+            window_id=parts[0],
+            index=int(parts[1]),
+            pane_id=parts[2],
+            command=parts[3],
+            agent=parts[4],
+            state=parts[5],
+        ))
+    windows.sort(key=lambda w: w.index)
+    return windows
+
+
+def capture_pane(pane_id: str) -> str | None:
+    # capture joined lines from the active pane of a window
+    rc, out, _ = run_tmux(TABS_SOCKET, "capture-pane", "-p", "-J", "-t", pane_id)
+    return out if rc == 0 else None
+
+
+class TabsBot:
+    def __init__(self, client: Any, config: Config) -> None:
+        # initialize local state for stream reconciliation, events, and rate budget
+        self.client = client
+        self.config = config
+        self.host = short_host()
+        self.stream_name = f"tabs-{self.host}"
+        self.stream_id: int | None = None
+        self.bot_id: int | None = None
+        self.queue_id: str | None = None
+        self.last_event_id = -1
+        self.tabs: dict[str, TabState] = {}
+        self.reconciled = False
+        self.tabs_unreachable = False
+        self.edit_limit_logged = False
+        self.delete_fallback_logged = False
+        self.req_times: deque[float] = deque()
+
+    def prune_rate(self, now: float) -> None:
+        # drop request timestamps older than the one-minute sliding window
+        cutoff = now - RATE_WINDOW
+        while self.req_times and self.req_times[0] <= cutoff:
+            self.req_times.popleft()
+
+    def record_req(self) -> None:
+        # record an outgoing zulip api request against the rate budget
+        now = time.monotonic()
+        self.prune_rate(now)
+        self.req_times.append(now)
+
+    def over_budget(self, now: float) -> bool:
+        # return true when recent api calls reach the per-minute cap
+        self.prune_rate(now)
+        return len(self.req_times) >= MAX_REQS_PER_MIN
+
+    def latest_topic_message(self, topic: str) -> dict[str, Any] | None:
+        # fetch the newest raw message in a topic for restore or resolve
+        self.record_req()
+        res = self.client.get_messages({
+            "anchor": "newest",
+            "num_before": 1,
+            "num_after": 0,
+            "apply_markdown": False,
+            "narrow": [
+                {"operator": "stream", "operand": self.stream_name},
+                {"operator": "topic", "operand": topic},
+            ],
+        })
+        if res.get("result") != "success":
+            log.warning("history lookup failed for %s: %s", topic, res.get("msg", res))
+            return None
+        messages = res.get("messages", [])
+        return messages[-1] if messages else None
+
+    def restore_screen_msg(self, tab: TabState) -> None:
+        # reuse the bot's last message so restarts avoid duplicate posts
+        msg = self.latest_topic_message(tab.topic)
+        if msg is not None and msg.get("sender_id") == self.bot_id:
+            tab.screen_msg_id = int(msg["id"])
+            tab.last_content = str(msg.get("content", ""))
+
+    def ensure_stream(self) -> int | None:
+        # return immediately once the stream is ready and topics are reconciled
+        if self.stream_id is not None and self.reconciled:
+            return self.stream_id
+
+        # fetch the bot's own numeric user id once for subscriptions and filtering
+        if self.bot_id is None:
+            self.record_req()
+            profile = self.client.get_profile()
+            if profile.get("result") != "success":
+                log.warning("get_profile failed: %s", profile.get("msg", profile))
+                return None
+            self.bot_id = int(profile["user_id"])
+
+        # create or subscribe both bot and owner to the private host stream
+        principals = [self.bot_id] if self.bot_id == self.config.owner_id else [self.bot_id, self.config.owner_id]
+        self.record_req()
+        sub_res = self.client.add_subscriptions(
+            streams=[{"name": self.stream_name}],
+            principals=principals,
+            invite_only=True,
+        )
+        if sub_res.get("result") != "success":
+            log.warning("add_subscriptions failed for %s: %s", self.stream_name, sub_res.get("msg", sub_res))
+            return None
+
+        # resolve the numeric stream id needed by topic management endpoints
+        self.record_req()
+        id_res = self.client.get_stream_id(self.stream_name)
+        if id_res.get("result") != "success":
+            log.warning("get_stream_id failed for %s: %s", self.stream_name, id_res.get("msg", id_res))
+            return None
+        self.stream_id = int(id_res["stream_id"])
+
+        # on first startup, map existing suffixed topics in this stream
+        if not self.reconciled:
+            self.record_req()
+            topics_res = self.client.get_stream_topics(self.stream_id)
+            if topics_res.get("result") != "success":
+                log.warning("get_stream_topics failed: %s", topics_res.get("msg", topics_res))
+                return None
+            for entry in topics_res.get("topics", []):
+                topic = str(entry.get("name", ""))
+                wid = parse_topic(topic)
+                if wid is None:
+                    continue
+                if wid in self.tabs:
+                    max_id = entry.get("max_id")
+                    self.remove_topic(topic, int(max_id) if max_id is not None else None)
+                    continue
+                tab = TabState(window_id=wid, topic=topic)
+                self.restore_screen_msg(tab)
+                self.tabs[wid] = tab
+            self.reconciled = True
+        return self.stream_id
+
+    def remove_topic(self, topic: str, msg_id: int | None) -> None:
+        # never touch topics without a window id suffix or already resolved
+        if parse_topic(topic) is None or self.stream_id is None:
+            return
+
+        # try deleting the topic via call_endpoint because zulip 0.9.1 lacks delete_topic
+        res: dict[str, Any] = {}
+        for _ in range(10):
+            self.record_req()
+            res = self.client.call_endpoint(
+                url=f"streams/{self.stream_id}/delete_topic",
+                method="POST",
+                request={"topic_name": topic},
+            )
+            if res.get("result") != "success":
+                break
+            if res.get("complete", True):
+                return
+        if res.get("result") == "success":
+            return
+
+        # fall back to zulip's resolved-topic prefix when deletion lacks admin rights
+        if not self.delete_fallback_logged:
+            log.warning("delete_topic failed (%s); resolving closed topics instead", res.get("msg", res))
+            self.delete_fallback_logged = True
+        target_id = msg_id
+        if target_id is None:
+            latest = self.latest_topic_message(topic)
+            if latest is None:
+                return
+            target_id = int(latest["id"])
+        self.record_req()
+        move_res = self.client.update_message({
+            "message_id": target_id,
+            "topic": f"{RESOLVED_PREFIX}{topic}",
+            "propagate_mode": "change_all",
+        })
+        if move_res.get("result") != "success":
+            log.warning("failed to resolve topic %s: %s", topic, move_res.get("msg", move_res))
+
+    def safe_react(self, msg_id: int, emoji: str) -> None:
+        # add an emoji reaction without failing the loop on api errors
+        self.record_req()
+        res = self.client.add_reaction({"message_id": msg_id, "emoji_name": emoji})
+        if res.get("result") != "success":
+            log.warning("failed to react with %s: %s", emoji, res.get("msg", res))
+
+    def reply(self, topic: str, content: str) -> None:
+        # send a short command reply into the same stream topic
+        self.record_req()
+        res = self.client.send_message({
+            "type": "stream",
+            "to": self.stream_name,
+            "topic": topic,
+            "content": content,
+        })
+        if res.get("result") != "success":
+            log.warning("failed to reply in %s: %s", topic, res.get("msg", res))
+
+    def post_fresh_screen(self, tab: TabState, window: Window, content: str, mention: bool, now: float) -> None:
+        # send a new screen message at the bottom of the topic
+        self.record_req()
+        res = self.client.send_message({
+            "type": "stream",
+            "to": self.stream_name,
+            "topic": tab.topic,
+            "content": content,
+        })
+        if res.get("result") == "success":
+            tab.screen_msg_id = int(res["id"])
+            tab.last_content = content
+            tab.last_edit = now
+            tab.screen_mentioned = mention
+            tab.last_state = window.state
+        else:
+            log.warning("failed to send screen for %s: %s", tab.window_id, res.get("msg", res))
+
+    def sync_rename(self, tab: TabState, window: Window, now: float) -> None:
+        # defer topic renames to at most once per thirty seconds per topic
+        target = topic_name(window)
+        tab.pending_topic = target if target != tab.topic else None
+        if tab.pending_topic is None or now - tab.last_rename < RENAME_INTERVAL:
+            return
+
+        # update locally if no message has created the topic on zulip yet
+        if tab.screen_msg_id is None:
+            tab.topic = tab.pending_topic
+            tab.pending_topic = None
+            return
+
+        # move the entire topic and record the rename timestamp on success
+        self.record_req()
+        res = self.client.update_message({
+            "message_id": tab.screen_msg_id,
+            "topic": tab.pending_topic,
+            "propagate_mode": "change_all",
+        })
+        if res.get("result") == "success":
+            tab.topic = tab.pending_topic
+            tab.last_rename = now
+            tab.pending_topic = None
+        else:
+            log.warning("failed to rename %s: %s", tab.window_id, res.get("msg", res))
+
+    def sync_screen(self, tab: TabState, window: Window, now: float) -> None:
+        # capture the active pane and skip if tmux cannot read it
+        tab.pane_id = window.pane_id
+        raw = capture_pane(window.pane_id)
+        if raw is None:
+            return
+
+        # decide whether to post fresh or edit the current screen message
+        turned_feedback = tab.last_state is not None and tab.last_state != "feedback" and window.state == "feedback"
+        need_fresh = tab.screen_msg_id is None or tab.fresh_screen or turned_feedback
+        mention = turned_feedback or (not need_fresh and tab.screen_mentioned and window.state == "feedback")
+        content = format_screen(window, raw, self.config.owner_id if mention else None)
+
+        # post a fresh screen message at the bottom when triggered
+        if need_fresh:
+            tab.fresh_screen = False
+            self.post_fresh_screen(tab, window, content, mention, now)
+            return
+
+        # edit the existing screen message when changed, throttled, and under budget
+        if content != tab.last_content and now - tab.last_edit >= EDIT_INTERVAL:
+            if self.over_budget(now):
+                tab.last_state = window.state
+                return
+            self.record_req()
+            res = self.client.update_message({"message_id": tab.screen_msg_id, "content": content})
+            if res.get("result") == "success":
+                tab.last_content = content
+                tab.last_edit = now
+                tab.screen_mentioned = mention
+            elif is_edit_limit_error(res):
+                if not self.edit_limit_logged:
+                    log.warning("message edit hit org time limit; set organization permissions > message editing to allow editing any time")
+                    self.edit_limit_logged = True
+                self.post_fresh_screen(tab, window, content, mention, now)
+                return
+            elif "invalid message" in str(res.get("msg", "")).lower():
+                self.post_fresh_screen(tab, window, content, mention, now)
+                return
+            else:
+                log.warning("failed to edit screen for %s: %s", tab.window_id, res.get("msg", res))
+        tab.last_state = window.state
+
+    def reconcile_once(self) -> None:
+        # ensure the host stream exists and query live tmux windows
+        stream_id = self.ensure_stream()
+        if stream_id is None:
+            return
+        windows = list_windows()
+        if windows is None:
+            if not self.tabs_unreachable:
+                log.warning("tmux tabs server is not running; keeping topics")
+                self.tabs_unreachable = True
+            return
+        self.tabs_unreachable = False
+
+        # remove or resolve topics whose tmux windows no longer exist
+        live_ids = {w.window_id for w in windows}
+        for wid in list(self.tabs):
+            if wid not in live_ids:
+                tab = self.tabs.pop(wid)
+                self.remove_topic(tab.topic, tab.screen_msg_id)
+
+        # register newly opened windows; zulip creates the topic on first post
+        for w in windows:
+            if w.window_id in self.tabs:
+                continue
+            self.tabs[w.window_id] = TabState(window_id=w.window_id, topic=topic_name(w), pane_id=w.pane_id)
+
+        # synchronize topic names and mirrored screen content without reordering
+        now = time.monotonic()
+        for w in windows:
+            tab = self.tabs.get(w.window_id)
+            if tab is not None:
+                self.sync_rename(tab, w, now)
+        for w in windows:
+            tab = self.tabs.get(w.window_id)
+            if tab is not None:
+                self.sync_screen(tab, w, now)
+
+    def register_queue(self) -> bool:
+        # register a message event queue narrowed to our host stream
+        self.record_req()
+        res = self.client.register(
+            event_types=["message"],
+            narrow=[["stream", self.stream_name]],
+            apply_markdown=False,
+        )
+        if res.get("result") != "success":
+            log.warning("failed to register event queue: %s", res.get("msg", res))
+            self.queue_id = None
+            return False
+        self.queue_id = str(res["queue_id"])
+        self.last_event_id = int(res["last_event_id"])
+        return True
+
+    def poll_events(self) -> None:
+        # fetch pending stream message events non-blocking and re-register on expiry
+        if self.stream_id is None:
+            return
+        if self.queue_id is None and not self.register_queue():
+            return
+        self.record_req()
+        res = self.client.get_events(
+            queue_id=self.queue_id,
+            last_event_id=self.last_event_id,
+            dont_block=True,
+        )
+        if res.get("result") != "success":
+            if res.get("code") == "BAD_EVENT_QUEUE_ID":
+                log.info("event queue expired; re-registering")
+                self.queue_id = None
+                self.register_queue()
+            else:
+                log.warning("get_events failed: %s", res.get("msg", res))
+            return
+
+        # advance last_event_id and dispatch each incoming stream message
+        for event in res.get("events", []):
+            eid = event.get("id")
+            if eid is not None:
+                self.last_event_id = max(self.last_event_id, int(eid))
+            if event.get("type") == "message":
+                self.on_message(event["message"])
+
+    def find_tab(self, message: dict[str, Any]) -> TabState | None:
+        # match only stream messages in our stream whose topic maps live
+        if message.get("type") != "stream":
+            return None
+        msg_stream_id = message.get("stream_id")
+        if msg_stream_id is not None:
+            if self.stream_id is not None and int(msg_stream_id) != self.stream_id:
+                return None
+        elif message.get("display_recipient") != self.stream_name:
+            return None
+        wid = parse_topic(str(message.get("subject", "")))
+        return self.tabs.get(wid) if wid is not None else None
+
+    def handle_command(self, msg_id: int, content: str, tab: TabState) -> None:
+        # split the bang command and its arguments
+        parts = content.strip().split()
+        cmd = parts[0].lower()
+        args = parts[1:]
+
+        # handle allowlisted tmux key sequences
+        if cmd == "!keys":
+            bad = validate_keys(args)
+            if not args or bad:
+                text = "usage: !keys K1 K2 ..." if not args else f"disallowed keys: {' '.join(bad)}"
+                self.reply(tab.topic, text)
+                self.safe_react(msg_id, FAIL_REACTION)
+                tab.fresh_screen = True
+                return
+            rc, _, err = run_tmux(TABS_SOCKET, "send-keys", "-t", tab.window_id, "--", *args)
+            if rc == 0:
+                self.safe_react(msg_id, OK_REACTION)
+                tab.fresh_screen = True
+            else:
+                log.warning("send-keys failed for %s: %s", tab.window_id, err.strip())
+                self.safe_react(msg_id, FAIL_REACTION)
+            return
+
+        # handle opening a new tmux window and linking its zulip topic
+        if cmd == "!new":
+            rc, out, err = run_tmux(TABS_SOCKET, "new-window", "-d", "-P", "-F", "#{window_id}")
+            if rc != 0:
+                log.warning("new-window failed: %s", err.strip())
+                self.safe_react(msg_id, FAIL_REACTION)
+                return
+            new_wid = out.strip()
+            self.reconcile_once()
+            new_tab = self.tabs.get(new_wid)
+            text = f"opened #**{self.stream_name}>{new_tab.topic}**" if new_tab else "opened window, topic pending"
+            self.reply(tab.topic, text)
+            self.safe_react(msg_id, OK_REACTION)
+            tab.fresh_screen = True
+            return
+
+        # handle closing the current topic's tmux window
+        if cmd == "!close":
+            rc, _, err = run_tmux(TABS_SOCKET, "kill-window", "-t", tab.window_id)
+            if rc == 0:
+                self.safe_react(msg_id, OK_REACTION)
+            else:
+                log.warning("kill-window failed for %s: %s", tab.window_id, err.strip())
+                self.safe_react(msg_id, FAIL_REACTION)
+            return
+
+        # handle help and reject unknown bang commands
+        if cmd == "!help":
+            self.reply(tab.topic, HELP_TEXT)
+            self.safe_react(msg_id, OK_REACTION)
+            tab.fresh_screen = True
+            return
+        self.reply(tab.topic, f"unknown command: {cmd} (try !help)")
+        self.safe_react(msg_id, FAIL_REACTION)
+        tab.fresh_screen = True
+
+    def on_message(self, message: dict[str, Any]) -> None:
+        # ignore non-owners, the bot itself, empty messages, and non-mirrored topics
+        sender_id = message.get("sender_id")
+        if sender_id != self.config.owner_id or sender_id == self.bot_id:
+            return
+        tab = self.find_tab(message)
+        content = str(message.get("content", ""))
+        if tab is None or not content:
+            return
+        msg_id = int(message["id"])
+
+        # dispatch bang commands separately from literal text input
+        if content.startswith("!"):
+            self.handle_command(msg_id, content, tab)
+            return
+
+        # flatten newlines into spaces, send literal text, then send enter
+        line = content.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+        rc1, _, err1 = run_tmux(TABS_SOCKET, "send-keys", "-t", tab.window_id, "-l", "--", line)
+        rc2, _, err2 = (0, "", "") if rc1 != 0 else run_tmux(TABS_SOCKET, "send-keys", "-t", tab.window_id, "Enter")
+        if rc1 == 0 and rc2 == 0:
+            self.safe_react(msg_id, OK_REACTION)
+            tab.fresh_screen = True
+        else:
+            log.warning("text send failed for %s: %s", tab.window_id, (err1 or err2).strip())
+            self.safe_react(msg_id, FAIL_REACTION)
+
+    def run_forever(self) -> None:
+        # poll tmux and zulip events in one plain synchronous loop
+        log.info("starting zulip-tabs on %s (stream %s)", self.host, self.stream_name)
+        while True:
+            try:
+                self.reconcile_once()
+                self.poll_events()
+            except KeyboardInterrupt:
+                log.info("stopping zulip-tabs")
+                return
+            except Exception as exc:
+                log.exception("unexpected error during loop: %s", exc)
+            time.sleep(POLL_INTERVAL)
+
+
+def bot_running() -> bool:
+    # probe the dedicated zulip-tabs tmux socket for the bot session
+    rc, _, _ = run_tmux(BOT_SOCKET, "has-session", "-t", BOT_SESSION)
+    return rc == 0
+
+
+def cmd_status() -> None:
+    # report whether the bot session is running and the short host
+    state = "running" if bot_running() else "stopped"
+    print(f"{state} ({short_host()})")
+
+
+def cmd_start() -> None:
+    # launch the foreground bot inside a detached tmux session if stopped
+    if bot_running():
+        print(f"already running ({short_host()})")
+        return
+    script = str(Path(__file__).resolve())
+    rc, _, err = run_tmux(BOT_SOCKET, "new-session", "-d", "-s", BOT_SESSION, "--", script, "run")
+    assert rc == 0, f"failed to start bot session: {err.strip()}"
+    print(f"started ({short_host()})")
+
+
+def cmd_stop() -> None:
+    # terminate the detached bot tmux session if it is running
+    if not bot_running():
+        print(f"already stopped ({short_host()})")
+        return
+    rc, _, err = run_tmux(BOT_SOCKET, "kill-session", "-t", BOT_SESSION)
+    assert rc == 0, f"failed to stop bot session: {err.strip()}"
+    print(f"stopped ({short_host()})")
+
+
+def cmd_log() -> None:
+    # print the last fifty non-trailing-blank lines of the bot pane
+    if not bot_running():
+        print(f"stopped ({short_host()})")
+        return
+    rc, out, err = run_tmux(BOT_SOCKET, "capture-pane", "-p", "-J", "-S", "-200", "-t", BOT_SESSION)
+    assert rc == 0, f"failed to capture bot log: {err.strip()}"
+    lines = out.splitlines()
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if lines:
+        print("\n".join(lines[-LOG_LINES:]))
+
+
+def cmd_run() -> None:
+    # validate config, set up logging, and run the zulip client loop
+    config = validate_config(config_dir())
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    client = zulip.Client(config_file=str(config.zuliprc))
+    TabsBot(client, config).run_forever()
+
+
+def main() -> None:
+    # dispatch the single subcommand from command-line arguments
+    cmd = sys.argv[1] if len(sys.argv) == 2 else ""
+    if cmd == "run":
+        cmd_run()
+    elif cmd == "start":
+        cmd_start()
+    elif cmd == "stop":
+        cmd_stop()
+    elif cmd == "status":
+        cmd_status()
+    elif cmd == "log":
+        cmd_log()
+    else:
+        print("usage: zulip-tabs <run|start|stop|status|log>", file=sys.stderr)
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()
