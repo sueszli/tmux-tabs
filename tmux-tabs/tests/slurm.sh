@@ -10,7 +10,7 @@ cp "$repo/slurm.sh" "$HOME/.local/share/tmux-tabs/slurm.sh"
 nodes=$HOME/.config/tabs/login-nodes
 
 # only stubs and basic tools are on PATH
-for tool in bash cat dirname basename mktemp mkdir rm sleep hostname id grep timeout head cksum; do
+for tool in bash cat dirname basename mktemp mkdir rm sleep hostname id timeout head cksum; do
     ln -s "$(type -P "$tool")" "$sandbox/sys/$tool"
 done
 cat >"$sandbox/bin/tmux" <<'MOCK'
@@ -42,6 +42,12 @@ cat >"$sandbox/bin/systemd-run" <<'MOCK'
 printf 'systemd-run %s\n' "$*" >>"$TMUX_CALLS"
 shift 3
 exec "$@"
+MOCK
+# the job cgroup check reads /proc, so fake its answer
+cat >"$sandbox/bin/grep" <<MOCK
+#!/usr/bin/env bash
+[ "\${!#}" != /proc/self/cgroup ] || exit "\${TABS_TEST_IN_JOB:-1}"
+exec $(type -P grep) "\$@"
 MOCK
 printf '#!/usr/bin/env bash\n' >"$sandbox/bin/sbatch"
 chmod +x "$sandbox/bin/"*
@@ -119,10 +125,12 @@ rm "$nodes"
 
 # user scope only with lingering, outside a job and when systemd-run works
 TABS_TEST_LINGER=yes run_tabs
-grep -qs slurm /proc/self/cgroup || grep -q '^systemd-run --scope --user --quiet tmux -L tabs -f /dev/fd/[0-9]* new-session -A -s tabs$' "$TMUX_CALLS"
+grep -q '^systemd-run --scope --user --quiet tmux -L tabs -f /dev/fd/[0-9]* new-session -A -s tabs$' "$TMUX_CALLS"
 run_tabs
 no_scope
 TABS_TEST_LINGER=yes SLURM_JOB_ID=1 run_tabs
+no_scope
+TABS_TEST_LINGER=yes TABS_TEST_IN_JOB=0 run_tabs
 no_scope
 TABS_TEST_LINGER=yes TABS_TEST_SCOPE=1 run_tabs
 no_scope
