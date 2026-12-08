@@ -5,8 +5,7 @@ sandbox=$(mktemp -d)
 trap 'rm -rf "$sandbox"' EXIT
 export HOME=$sandbox/home XDG_CONFIG_HOME=$sandbox/config
 export CLAUDE_CONFIG_DIR=$HOME/.claude CODEX_HOME=$HOME/.codex PI_CODING_AGENT_DIR=$HOME/.pi/agent
-mkdir -p "$CLAUDE_CONFIG_DIR" "$HOME/.local/share/tmux-tabs"
-cp "$repo/tmux-tabs/guardrails.sh" "$HOME/.local/share/tmux-tabs/guardrails.sh"
+mkdir -p "$CLAUDE_CONFIG_DIR"
 run() { bash "$repo/tmux-tabs/tmux-tabs.sh" sync-rules; }
 
 # arguments are rejected before anything is written
@@ -20,7 +19,7 @@ printf 'Claude-only instruction\n' >"$CLAUDE_CONFIG_DIR/CLAUDE.md"
 chmod 640 "$CLAUDE_CONFIG_DIR/CLAUDE.md"
 run
 # verify faithful syncing of the whole policy, not individual prose choices
-source "$repo/tmux-tabs/guardrails.sh"
+source "$repo/tmux-tabs/tmux-tabs.sh"
 printf '%s\n' "$TABS_DEFAULT_POLICY" >"$sandbox/expected-policy"
 for file in "$CLAUDE_CONFIG_DIR/CLAUDE.md" "$CODEX_HOME/AGENTS.md" "$PI_CODING_AGENT_DIR/AGENTS.md"; do
     awk '
