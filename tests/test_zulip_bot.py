@@ -1,17 +1,10 @@
-#!/usr/bin/env -S uv run --script
-# /// script
-# requires-python = ">=3.11"
-# dependencies = ["zulip==0.9.1", "tyro"]
-# ///
-
 import importlib.util
-import os
 import sys
-import tempfile
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, patch
 
+import pytest
 import tyro
 
 SCRIPT_PATH = Path(__file__).resolve().parent.parent / "zulip-bot" / "zulip_bot.py"
@@ -87,10 +80,15 @@ class FakeClient:
         return self.events_res
 
 
-def make_bot(client: FakeClient | None = None) -> tuple[Bot, FakeClient]:
-    c = client or FakeClient()
-    with patch.object(bot_mod, "short_host", return_value="box"):
-        return Bot(c, bot_id=1, owner_id=9), c
+@pytest.fixture
+def client() -> FakeClient:
+    return FakeClient()
+
+
+@pytest.fixture
+def bot(client: FakeClient, monkeypatch: pytest.MonkeyPatch) -> Bot:
+    monkeypatch.setattr(bot_mod, "short_host", lambda: "box")
+    return Bot(client, bot_id=1, owner_id=9)
 
 
 def test_topic_naming_and_parsing() -> None:
@@ -150,80 +148,83 @@ def test_list_windows_parsing() -> None:
         assert Tmux.list_windows() is None
 
 
-def test_owner_lookup_retry_and_missing_owner() -> None:
-    with tempfile.TemporaryDirectory() as tmp:
-        env = {"XDG_CONFIG_HOME": tmp}
-        msg = ""
-        with patch.dict(os.environ, env), patch.object(bot_mod.zulip, "Client", side_effect=KeyboardInterrupt()), patch.object(bot_mod.time, "sleep", side_effect=KeyboardInterrupt()):
-            try:
-                bot_mod.load_identity()
-            except AssertionError as exc:
-                msg = str(exc)
-        assert "missing zuliprc" in msg, msg
+def test_load_identity_missing_and_bad_permissions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    with patch.object(bot_mod.zulip, "Client", side_effect=KeyboardInterrupt()), patch.object(bot_mod.time, "sleep", side_effect=KeyboardInterrupt()):
+        with pytest.raises(AssertionError, match="missing zuliprc"):
+            bot_mod.load_identity()
 
-        cfg_dir = Path(tmp) / "zulip-tabs"
-        cfg_dir.mkdir()
-        rc = cfg_dir / "zuliprc"
-        rc.write_text("[api]\n", encoding="utf-8")
-        rc.chmod(0o644)
-        msg = ""
-        with patch.dict(os.environ, env), patch.object(bot_mod.zulip, "Client", side_effect=KeyboardInterrupt()), patch.object(bot_mod.time, "sleep", side_effect=KeyboardInterrupt()):
-            try:
-                bot_mod.load_identity()
-            except AssertionError as exc:
-                msg = str(exc)
-        assert "0600" in msg, msg
-
-        rc.chmod(0o600)
-        flaky = Mock()
-        flaky.get_profile.side_effect = [
-            RuntimeError("transient"),
-            {"result": "error", "msg": "busy"},
-            {"result": "success", "user_id": 7},
-            {"result": "success", "user_id": 7},
-            {"result": "success", "user_id": 7},
-            {"result": "success", "user_id": 7},
-            {"result": "success", "user_id": 7},
-        ]
-        flaky.get_user_by_id.side_effect = [
-            {"result": "error", "msg": "retry"},
-            {"result": "success"},
-            {"result": "success", "user": None},
-            {"result": "success", "user": {"bot_owner_id": "not-an-int"}},
-            {"result": "success", "user": {"bot_owner_id": 99}},
-        ]
-        with patch.dict(os.environ, env), patch.object(bot_mod.zulip, "Client", return_value=flaky), patch.object(bot_mod.time, "sleep", side_effect=[None, None, None, None, None, None, KeyboardInterrupt()]) as sleep_mock:
-            res = bot_mod.load_identity()
-        assert res is not None
-        _, bot_id, owner_id = res
-        assert (bot_id, owner_id) == (7, 99)
-        assert sleep_mock.call_count == 6
-
-        no_owner = Mock()
-        no_owner.get_profile.return_value = {"result": "success", "user_id": 7}
-        no_owner.get_user_by_id.return_value = {"result": "success", "user": {"bot_owner_id": None}}
-        msg = ""
-        with patch.dict(os.environ, env), patch.object(bot_mod.zulip, "Client", return_value=no_owner), patch.object(bot_mod.time, "sleep", side_effect=KeyboardInterrupt()):
-            try:
-                bot_mod.load_identity()
-            except AssertionError as exc:
-                msg = str(exc)
-        assert "owner" in msg, msg
-
-        interrupt = Mock()
-        interrupt.get_profile.side_effect = KeyboardInterrupt()
-        with patch.dict(os.environ, env), patch.object(bot_mod.zulip, "Client", return_value=interrupt), patch.object(bot_mod.time, "sleep", side_effect=KeyboardInterrupt()):
-            assert bot_mod.load_identity() is None
-
-        retry_err = Mock()
-        retry_err.get_profile.return_value = {"result": "error", "msg": "busy"}
-        with patch.dict(os.environ, env), patch.object(bot_mod.zulip, "Client", return_value=retry_err), patch.object(bot_mod.time, "sleep", side_effect=KeyboardInterrupt()), patch.object(bot_mod.log, "info") as info_mock:
-            assert bot_mod.load_identity() is None
-        info_mock.assert_called_with("stopping zulip-bot")
+    cfg_dir = tmp_path / "zulip-tabs"
+    cfg_dir.mkdir()
+    rc = cfg_dir / "zuliprc"
+    rc.write_text("[api]\n", encoding="utf-8")
+    rc.chmod(0o644)
+    with patch.object(bot_mod.zulip, "Client", side_effect=KeyboardInterrupt()), patch.object(bot_mod.time, "sleep", side_effect=KeyboardInterrupt()):
+        with pytest.raises(AssertionError, match="0600"):
+            bot_mod.load_identity()
 
 
-def test_ensure_stream_atomic_and_restart_reuse_max_id() -> None:
-    bot, client = make_bot()
+def test_load_identity_retries_transient_and_malformed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    cfg_dir = tmp_path / "zulip-tabs"
+    cfg_dir.mkdir()
+    rc = cfg_dir / "zuliprc"
+    rc.write_text("[api]\n", encoding="utf-8")
+    rc.chmod(0o600)
+
+    flaky = Mock()
+    flaky.get_profile.side_effect = [
+        RuntimeError("transient"),
+        {"result": "error", "msg": "busy"},
+        {"result": "success", "user_id": 7},
+        {"result": "success", "user_id": 7},
+        {"result": "success", "user_id": 7},
+        {"result": "success", "user_id": 7},
+        {"result": "success", "user_id": 7},
+    ]
+    flaky.get_user_by_id.side_effect = [
+        {"result": "error", "msg": "retry"},
+        {"result": "success"},
+        {"result": "success", "user": None},
+        {"result": "success", "user": {"bot_owner_id": "not-an-int"}},
+        {"result": "success", "user": {"bot_owner_id": 99}},
+    ]
+    with patch.object(bot_mod.zulip, "Client", return_value=flaky), patch.object(bot_mod.time, "sleep", side_effect=[None, None, None, None, None, None, KeyboardInterrupt()]) as sleep_mock:
+        res = bot_mod.load_identity()
+    assert res is not None
+    _, bot_id, owner_id = res
+    assert (bot_id, owner_id) == (7, 99)
+    assert sleep_mock.call_count == 6
+
+
+def test_load_identity_missing_owner_and_interrupt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    cfg_dir = tmp_path / "zulip-tabs"
+    cfg_dir.mkdir()
+    rc = cfg_dir / "zuliprc"
+    rc.write_text("[api]\n", encoding="utf-8")
+    rc.chmod(0o600)
+
+    no_owner = Mock()
+    no_owner.get_profile.return_value = {"result": "success", "user_id": 7}
+    no_owner.get_user_by_id.return_value = {"result": "success", "user": {"bot_owner_id": None}}
+    with patch.object(bot_mod.zulip, "Client", return_value=no_owner), patch.object(bot_mod.time, "sleep", side_effect=KeyboardInterrupt()):
+        with pytest.raises(AssertionError, match="owner"):
+            bot_mod.load_identity()
+
+    interrupt = Mock()
+    interrupt.get_profile.side_effect = KeyboardInterrupt()
+    with patch.object(bot_mod.zulip, "Client", return_value=interrupt), patch.object(bot_mod.time, "sleep", side_effect=KeyboardInterrupt()):
+        assert bot_mod.load_identity() is None
+
+    retry_err = Mock()
+    retry_err.get_profile.return_value = {"result": "error", "msg": "busy"}
+    with patch.object(bot_mod.zulip, "Client", return_value=retry_err), patch.object(bot_mod.time, "sleep", side_effect=KeyboardInterrupt()), patch.object(bot_mod.log, "info") as info_mock:
+        assert bot_mod.load_identity() is None
+    info_mock.assert_called_with("stopping zulip-bot")
+
+
+def test_ensure_stream_atomic_and_restart_reuse_max_id(bot: Bot, client: FakeClient) -> None:
     client.topics_res = {"result": "error", "msg": "boom"}
     assert bot.ensure_stream() is None
     assert bot.stream_id is None
@@ -247,8 +248,7 @@ def test_ensure_stream_atomic_and_restart_reuse_max_id() -> None:
     assert client.updates[0]["topic"] == "2 codex \u00b7 @1"
 
 
-def test_rename_throttle_on_failure() -> None:
-    bot, client = make_bot()
+def test_rename_throttle_on_failure(bot: Bot, client: FakeClient) -> None:
     tab = Tab(window_id="@1", topic="0 bash \u00b7 @1", screen_msg_id=50)
     win = Window("@1", 1, "bash", "claude", State.IDLE)
 
@@ -266,8 +266,7 @@ def test_rename_throttle_on_failure() -> None:
     assert tab.topic == "1 claude \u00b7 @1"
 
 
-def test_resolve_on_close_with_retry() -> None:
-    bot, client = make_bot()
+def test_resolve_on_close_with_retry(bot: Bot, client: FakeClient) -> None:
     bot.stream_id = 42
     bot.tabs["@1"] = Tab(window_id="@1", topic="0 bash \u00b7 @1", screen_msg_id=77)
     client.update_res = {"result": "error", "msg": "temp"}
@@ -289,8 +288,7 @@ def test_resolve_on_close_with_retry() -> None:
     assert bot.resolve_topic("0 bash \u00b7 @2", None) is True
 
 
-def test_close_command_on_last_window() -> None:
-    bot, client = make_bot()
+def test_close_command_on_last_window(bot: Bot, client: FakeClient) -> None:
     bot.stream_id = 42
     tab = Tab(window_id="@9", topic="0 bash \u00b7 @9", screen_msg_id=None)
     bot.tabs["@9"] = tab
@@ -310,8 +308,7 @@ def test_close_command_on_last_window() -> None:
     assert "@9" not in bot.tabs
 
 
-def test_edit_failure_fallback_and_throttle() -> None:
-    bot, client = make_bot()
+def test_edit_failure_fallback_and_throttle(bot: Bot, client: FakeClient) -> None:
     tab = Tab(window_id="@1", topic="0 claude \u00b7 @1", screen_msg_id=10, last_state=State.WORKING)
     win = Window("@1", 0, "bash", "claude", State.FEEDBACK)
 
@@ -350,8 +347,7 @@ def test_edit_failure_fallback_and_throttle() -> None:
     assert tab.screen_mentioned is True
 
 
-def test_fresh_screen_kept_on_failed_post() -> None:
-    bot, client = make_bot()
+def test_fresh_screen_kept_on_failed_post(bot: Bot, client: FakeClient) -> None:
     tab = Tab(window_id="@1", topic="0 bash \u00b7 @1", screen_msg_id=10, fresh_screen=True)
     win = Window("@1", 0, "bash", "", State.IDLE)
 
@@ -364,8 +360,7 @@ def test_fresh_screen_kept_on_failed_post() -> None:
     assert tab.fresh_screen is False
 
 
-def test_poll_events_generator_and_rate_limiter() -> None:
-    bot, client = make_bot()
+def test_poll_events_generator(bot: Bot, client: FakeClient) -> None:
     bot.stream_id = 42
     client.events_res = {
         "result": "success",
@@ -388,6 +383,8 @@ def test_poll_events_generator_and_rate_limiter() -> None:
     assert list(bot.poll_events()) == []
     assert len(client.register_calls) == 2
 
+
+def test_rate_limiter_blocks_and_recovers(bot: Bot, client: FakeClient) -> None:
     bot.req_times.clear()
     with patch.object(bot_mod.time, "monotonic", return_value=100.0):
         for _ in range(bot_mod.MAX_REQS_PER_MIN):
@@ -404,8 +401,7 @@ def test_poll_events_generator_and_rate_limiter() -> None:
     assert len(client.sent) == 1
 
 
-def test_command_dispatch_and_text_input() -> None:
-    bot, client = make_bot()
+def test_command_dispatch_and_text_input(bot: Bot, client: FakeClient) -> None:
     bot.stream_id = 42
     tab = Tab(window_id="@1", topic="0 bash \u00b7 @1", screen_msg_id=10)
     bot.tabs["@1"] = tab
@@ -515,13 +511,9 @@ def test_command_dispatch_and_text_input() -> None:
 
 
 def test_cli_flags() -> None:
-    msg = ""
     with patch.object(Tmux, "_run") as run_mock:
-        try:
+        with pytest.raises(AssertionError, match="at most one"):
             tyro.cli(bot_mod.main, args=["--start", "--stop"])
-        except AssertionError as exc:
-            msg = str(exc)
-    assert "at most one" in msg, msg
     run_mock.assert_not_called()
 
     calls: list[tuple[str, ...]] = []
@@ -564,28 +556,3 @@ def test_cli_flags() -> None:
     with patch.object(bot_mod, "load_identity", return_value=(FakeClient(), 1, 9)), patch.object(bot_mod, "run_loop", side_effect=lambda bot: ran.__setitem__("called", True)):
         tyro.cli(bot_mod.main, args=[])
     assert ran["called"] is True
-
-
-def main() -> None:
-    tests = [
-        test_topic_naming_and_parsing,
-        test_screen_formatting,
-        test_list_windows_parsing,
-        test_owner_lookup_retry_and_missing_owner,
-        test_ensure_stream_atomic_and_restart_reuse_max_id,
-        test_rename_throttle_on_failure,
-        test_resolve_on_close_with_retry,
-        test_close_command_on_last_window,
-        test_edit_failure_fallback_and_throttle,
-        test_fresh_screen_kept_on_failed_post,
-        test_poll_events_generator_and_rate_limiter,
-        test_command_dispatch_and_text_input,
-        test_cli_flags,
-    ]
-    for fn in tests:
-        fn()
-    print(f"zulip_bot tests passed ({len(tests)} tests)")
-
-
-if __name__ == "__main__":
-    main()
