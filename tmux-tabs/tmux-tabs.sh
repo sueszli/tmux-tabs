@@ -104,63 +104,27 @@ tabs_install_hooks() (
 #
 
 tabs_agent_hook() {
-    # update pane state and color tabs waiting for input
-    local agent event state='' style window windows
-    if [ "${1:-}" != refresh ]; then
-        if [[ ${TMUX%%,*} != */tabs || -z ${TMUX_PANE:-} ]]; then
-            printf '{}\n'
-            return 0
-        fi
-
-        agent=${1:-}
-        event=${2:-}
-        case $agent in claude | codex | pi) ;; *) return 1 ;; esac
-        case $event in
-            SessionEnd) ;;
-            SessionStart) state=idle ;;
-            Stop | StopFailure | Interrupt | PermissionRequest | PreQuestion) state=feedback ;;
-            UserPromptSubmit | PostToolUse | PostToolUseFailure | PostQuestion) state=working ;;
-            *) return 1 ;;
-        esac
-        [ "$(tmux -L tabs display-message -p -t "$TMUX_PANE" '#{pane_id}' 2>/dev/null)" = "$TMUX_PANE" ] || return 1
-
-        if [ -n "$state" ]; then
-            tmux -L tabs set-option -p -t "$TMUX_PANE" @tabs_agent "$agent" \; set-option -p -t "$TMUX_PANE" @tabs_state "$state" >/dev/null 2>&1
-        else
-            tmux -L tabs set-option -p -u -t "$TMUX_PANE" @tabs_agent \; set-option -p -u -t "$TMUX_PANE" @tabs_state >/dev/null 2>&1
-        fi
+    local agent=${1:-} event=${2:-} tmux=${TMUX:-} state
+    if [[ ${tmux%%,*} != */tabs || -z ${TMUX_PANE:-} ]]; then
+        printf '{}\n'
+        return 0
     fi
 
-    if [ "${1:-}" = refresh ]; then
-        # restore base styles when tmux reloads the tab configuration
-        tmux -L tabs set-option -g status-style 'bg=colour236,fg=colour245' >/dev/null 2>&1
-        tmux -L tabs set-option -g status-left-style default >/dev/null 2>&1
-        tmux -L tabs set-option -g status-right-style default >/dev/null 2>&1
-        tmux -L tabs set-option -gw window-status-style default >/dev/null 2>&1
-        tmux -L tabs set-option -gw window-status-current-style 'bg=colour250,fg=colour236,bold' >/dev/null 2>&1
-        tmux -L tabs set-option -gw window-status-last-style default >/dev/null 2>&1
-        tmux -L tabs set-option -gw window-status-activity-style reverse >/dev/null 2>&1
-        tmux -L tabs set-option -gw window-status-bell-style reverse >/dev/null 2>&1
-        windows=$(tmux -L tabs list-windows -a -F '#{window_id}' 2>/dev/null)
+    case $agent in claude | codex | pi) ;; *) return 1 ;; esac
+    case $event in
+        SessionEnd) state='' ;;
+        SessionStart) state=idle ;;
+        Stop | StopFailure | Interrupt | PermissionRequest | PreQuestion) state=feedback ;;
+        UserPromptSubmit | PostToolUse | PostToolUseFailure | PostQuestion) state=working ;;
+        *) return 1 ;;
+    esac
+    [ "$(tmux -L tabs display-message -p -t "$TMUX_PANE" '#{pane_id}' 2>/dev/null)" = "$TMUX_PANE" ] || return 1
+
+    if [ -n "$state" ]; then
+        tmux -L tabs set-option -p -t "$TMUX_PANE" @tabs_agent "$agent" \; set-option -p -t "$TMUX_PANE" @tabs_state "$state" >/dev/null 2>&1
     else
-        # a hook can only change the window containing its pane
-        windows=$(tmux -L tabs display-message -p -t "$TMUX_PANE" '#{window_id}' 2>/dev/null)
-        [ -n "$windows" ] || windows=$(tmux -L tabs list-windows -a -F '#{window_id}' 2>/dev/null)
+        tmux -L tabs set-option -p -u -t "$TMUX_PANE" @tabs_agent \; set-option -p -u -t "$TMUX_PANE" @tabs_state >/dev/null 2>&1
     fi
-
-    while IFS= read -r window; do
-        [ -n "$window" ] || continue
-        if grep -qx feedback < <(tmux -L tabs list-panes -t "$window" -F '#{@tabs_state}' 2>/dev/null); then
-            for style in window-status-style window-status-last-style window-status-activity-style window-status-bell-style; do
-                tmux -L tabs set-option -w -t "$window" "$style" 'bg=colour34,fg=colour232' >/dev/null 2>&1
-            done
-            tmux -L tabs set-option -w -t "$window" window-status-current-style 'bg=colour34,fg=colour232,bold' >/dev/null 2>&1
-        else
-            for style in window-status-style window-status-current-style window-status-last-style window-status-activity-style window-status-bell-style; do
-                tmux -L tabs set-option -wu -t "$window" "$style" >/dev/null 2>&1
-            done
-        fi
-    done <<<"$windows"
     tmux -L tabs refresh-client >/dev/null 2>&1 || true
     # codex stop requires json and claude code accepts the same empty response
     printf '{}\n'
@@ -197,21 +161,6 @@ resize() (
     exit 0
 )
 
-tab_label() {
-    # show the program name behind a node launcher
-    local root=$1 fallback=$2 pane=$3 agent state marker
-    agent=$(tmux -L tabs show-option -p -v -t "$pane" @tabs_agent 2>/dev/null)
-    state=$(tmux -L tabs show-option -p -v -t "$pane" @tabs_state 2>/dev/null)
-    if [ -z "$agent" ]; then
-        agent=$(ps -e -o pid=,ppid=,comm= | awk -v root="$root" -v fallback="$fallback" '{ parent[$1]=$2; command[$1]=$3 } END { for (pid in parent) { current=pid; while (current != root && current in parent) current=parent[current]; if (current == root && command[pid] ~ /(^|\/)(codex|claude)$/) { sub(/^.*\//, "", command[pid]); print command[pid]; exit } } print fallback }')
-    fi
-    marker='•'
-    if [ "$state" = working ] && [ $(($(date +%s) % 2)) -eq 1 ]; then
-        marker=' '
-    fi
-    printf '%s %s\n' "$marker" "$agent"
-}
-
 #
 # server config
 #
@@ -229,8 +178,8 @@ set -g status-style '\''bg=colour236,fg=colour245'\''
 set -g window-status-current-style '\''bg=colour250,fg=colour236,bold'\''
 set -g status-left '\'''\''
 set -g status-right '\'' ^T shell  ^W close  ^← ^→ switch '\''
-set -g window-status-format '\'' #(BASH_ENV=@TABS_SELF@ bash -c "tab_label #{pane_pid} #{pane_current_command} #{pane_id}") '\''
-set -g window-status-current-format '\'' #(BASH_ENV=@TABS_SELF@ bash -c "tab_label #{pane_pid} #{pane_current_command} #{pane_id}") '\''
+set -g window-status-format '\''#{?#{P:#{?#{==:#{@tabs_state},feedback},1,}},#[none#,bg=colour34#,fg=colour232],} #{?#{&&:#{==:#{@tabs_state},working},#{m:*[13579],%S}}, ,•} #{?@tabs_agent,#{@tabs_agent},#{pane_current_command}} '\''
+set -g window-status-current-format '\''#{?#{P:#{?#{==:#{@tabs_state},feedback},1,}},#[bg=colour34#,fg=colour232],} #{?#{&&:#{==:#{@tabs_state},working},#{m:*[13579],%S}}, ,•} #{?@tabs_agent,#{@tabs_agent},#{pane_current_command}} '\''
 
 # tab keys
 bind -n C-t new-window -c '\''#{pane_current_path}'\''
@@ -262,7 +211,6 @@ render() {
         return 1
     }
     rm -f "$file"
-    tabs_agent_hook refresh >/dev/null
 
     # query terminal size only from a shell, in a popup so nothing is typed into the pane
     pane_cmd=$(tmux -L tabs display-message -p -t "$pane" '#{pane_current_command}') || return 0
