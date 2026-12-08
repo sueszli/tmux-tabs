@@ -563,29 +563,34 @@ def load_identity() -> tuple[Any, int, int] | None:
     assert mode == 0o600, f"zuliprc must be mode 0600, got {oct(mode)}"
     client: Any = None
     while True:
+        ready = False
+        err: str | None = None
         try:
             client = client or zulip.Client(config_file=str(zuliprc))
             profile = client.get_profile()
-            user_res = client.get_user_by_id(int(profile["user_id"])) if profile.get("result") == "success" else None
+            profile_ok = profile.get("result") == "success"
+            bot_id = int(profile["user_id"]) if profile_ok else -1
+            user_res = client.get_user_by_id(bot_id) if profile_ok else None
+            user_ok = user_res is not None and user_res.get("result") == "success"
+            raw_owner = user_res["user"].get("bot_owner_id") if user_ok else None
+            owner_id = int(raw_owner) if raw_owner is not None else None
+            err = None if user_ok else (f"get_profile failed: {profile.get('msg', profile)}" if not profile_ok else f"get_user_by_id failed: {user_res.get('msg', user_res) if user_res else None}")
+            ready = user_ok
         except KeyboardInterrupt:
             log.info("stopping zulip-bot")
             return None
         except Exception as exc:
-            log.warning("startup lookup failed: %s", exc)
+            err = f"startup lookup failed: {exc}"
+        if ready:
+            break
+        log.warning("%s", err)
+        try:
             time.sleep(POLL_INTERVAL)
-            continue
-        if profile.get("result") != "success":
-            log.warning("get_profile failed: %s", profile.get("msg", profile))
-            time.sleep(POLL_INTERVAL)
-            continue
-        assert user_res is not None
-        if user_res.get("result") != "success":
-            log.warning("get_user_by_id failed: %s", user_res.get("msg", user_res))
-            time.sleep(POLL_INTERVAL)
-            continue
-        owner_id = user_res["user"].get("bot_owner_id")
-        assert owner_id is not None, "bot has no owner"
-        return client, int(profile["user_id"]), int(owner_id)
+        except KeyboardInterrupt:
+            log.info("stopping zulip-bot")
+            return None
+    assert owner_id is not None, "bot has no owner"
+    return client, bot_id, owner_id
 
 
 def main(*, start: bool = False, stop: bool = False) -> None:

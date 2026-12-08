@@ -181,17 +181,23 @@ def test_owner_lookup_retry_and_missing_owner() -> None:
             {"result": "error", "msg": "busy"},
             {"result": "success", "user_id": 7},
             {"result": "success", "user_id": 7},
+            {"result": "success", "user_id": 7},
+            {"result": "success", "user_id": 7},
+            {"result": "success", "user_id": 7},
         ]
         flaky.get_user_by_id.side_effect = [
             {"result": "error", "msg": "retry"},
+            {"result": "success"},
+            {"result": "success", "user": None},
+            {"result": "success", "user": {"bot_owner_id": "not-an-int"}},
             {"result": "success", "user": {"bot_owner_id": 99}},
         ]
-        with patch.dict(os.environ, env), patch.object(bot_mod.zulip, "Client", return_value=flaky), patch.object(bot_mod.time, "sleep", side_effect=[None, None, None, KeyboardInterrupt()]) as sleep_mock:
+        with patch.dict(os.environ, env), patch.object(bot_mod.zulip, "Client", return_value=flaky), patch.object(bot_mod.time, "sleep", side_effect=[None, None, None, None, None, None, KeyboardInterrupt()]) as sleep_mock:
             res = bot_mod.load_identity()
         assert res is not None
         _, bot_id, owner_id = res
         assert (bot_id, owner_id) == (7, 99)
-        assert sleep_mock.call_count == 3
+        assert sleep_mock.call_count == 6
 
         no_owner = Mock()
         no_owner.get_profile.return_value = {"result": "success", "user_id": 7}
@@ -208,6 +214,12 @@ def test_owner_lookup_retry_and_missing_owner() -> None:
         interrupt.get_profile.side_effect = KeyboardInterrupt()
         with patch.dict(os.environ, env), patch.object(bot_mod.zulip, "Client", return_value=interrupt), patch.object(bot_mod.time, "sleep", side_effect=KeyboardInterrupt()):
             assert bot_mod.load_identity() is None
+
+        retry_err = Mock()
+        retry_err.get_profile.return_value = {"result": "error", "msg": "busy"}
+        with patch.dict(os.environ, env), patch.object(bot_mod.zulip, "Client", return_value=retry_err), patch.object(bot_mod.time, "sleep", side_effect=KeyboardInterrupt()), patch.object(bot_mod.log, "info") as info_mock:
+            assert bot_mod.load_identity() is None
+        info_mock.assert_called_with("stopping zulip-bot")
 
 
 def test_ensure_stream_atomic_and_restart_reuse_max_id() -> None:
@@ -288,6 +300,7 @@ def test_close_command_on_last_window() -> None:
         bot_mod.on_message(bot, {"sender_id": 9, "subject": "0 bash \u00b7 @9", "content": "!close", "id": 888})
     assert tab.closed and tab.screen_msg_id == 888
     assert "@9" in bot.tabs
+    assert client.reactions[-1] == {"message_id": 888, "emoji_name": bot_mod.OK_REACTION}
     assert client.updates[-1]["message_id"] == 888
 
     client.update_res = None
@@ -323,6 +336,18 @@ def test_edit_failure_fallback_and_throttle() -> None:
 
     bot.sync_screen(tab, win, "after edit interval", now=33.0)
     assert len(client.updates) == updates_after_fail + 1
+
+    client.update_res = None
+    working_win = Window("@1", 0, "bash", "claude", State.WORKING)
+    updates_before_working = len(client.updates)
+    bot.sync_screen(tab, working_win, "running", now=34.0)
+    assert tab.last_state is State.WORKING
+    assert len(client.updates) == updates_before_working
+
+    bot.sync_screen(tab, win, "need input again", now=34.5)
+    assert len(client.sent) == 3
+    assert "@**|9**" in client.sent[-1]["content"]
+    assert tab.screen_mentioned is True
 
 
 def test_fresh_screen_kept_on_failed_post() -> None:
@@ -388,78 +413,104 @@ def test_command_dispatch_and_text_input() -> None:
     tab.fresh_screen = False
     bot_mod.on_message(bot, {"sender_id": 999, "subject": tab.topic, "content": "!help", "id": 1})
     assert client.sent == []
+    assert client.reactions == []
     assert tab.fresh_screen is False
 
     tab.fresh_screen = False
     bot_mod.on_message(bot, {"sender_id": 9, "subject": tab.topic, "content": "!help", "id": 2})
     assert client.sent[-1]["content"] == bot_mod.HELP_TEXT
-    assert client.reactions[-1]["emoji_name"] == bot_mod.OK_REACTION
+    assert client.reactions[-1] == {"message_id": 2, "emoji_name": bot_mod.OK_REACTION}
     assert tab.fresh_screen is True
 
     tab.fresh_screen = False
     bot_mod.on_message(bot, {"sender_id": 9, "subject": tab.topic, "content": "!keys", "id": 3})
     assert "usage: !keys" in client.sent[-1]["content"]
-    assert client.reactions[-1]["emoji_name"] == bot_mod.FAIL_REACTION
+    assert client.reactions[-1] == {"message_id": 3, "emoji_name": bot_mod.FAIL_REACTION}
     assert tab.fresh_screen is True
 
+    tmux_calls: list[tuple[str, ...]] = []
+
+    def fake_ok(socket_name: str, *args: str) -> tuple[int, str, str]:
+        tmux_calls.append((socket_name, *args))
+        return 0, "", ""
+
     tab.fresh_screen = False
-    with patch.object(Tmux, "send_keys", return_value=None) as sk:
+    with patch.object(Tmux, "_run", side_effect=fake_ok):
         bot_mod.on_message(bot, {"sender_id": 9, "subject": tab.topic, "content": "!keys C-c Enter", "id": 4})
-        sk.assert_called_once_with("@1", ["C-c", "Enter"])
-    assert client.reactions[-1]["emoji_name"] == bot_mod.OK_REACTION
+    assert tmux_calls == [(bot_mod.TABS_SOCKET, "send-keys", "-t", "@1", "--", "C-c", "Enter")]
+    assert client.reactions[-1] == {"message_id": 4, "emoji_name": bot_mod.OK_REACTION}
     assert tab.fresh_screen is True
 
+    tmux_calls.clear()
+
+    def fake_fail(socket_name: str, *args: str) -> tuple[int, str, str]:
+        tmux_calls.append((socket_name, *args))
+        return 1, "", "can't find pane"
+
     tab.fresh_screen = False
-    with patch.object(Tmux, "send_keys", return_value="can't find pane"):
+    with patch.object(Tmux, "_run", side_effect=fake_fail):
         bot_mod.on_message(bot, {"sender_id": 9, "subject": tab.topic, "content": "!keys C-c", "id": 5})
-    assert client.reactions[-1]["emoji_name"] == bot_mod.FAIL_REACTION
+    assert tmux_calls == [(bot_mod.TABS_SOCKET, "send-keys", "-t", "@1", "--", "C-c")]
+    assert client.reactions[-1] == {"message_id": 5, "emoji_name": bot_mod.FAIL_REACTION}
     assert tab.fresh_screen is False
 
     tab.fresh_screen = False
     bot_mod.on_message(bot, {"sender_id": 9, "subject": tab.topic, "content": "!bogus", "id": 6})
     assert "unknown command: !bogus" in client.sent[-1]["content"]
-    assert client.reactions[-1]["emoji_name"] == bot_mod.FAIL_REACTION
+    assert client.reactions[-1] == {"message_id": 6, "emoji_name": bot_mod.FAIL_REACTION}
     assert tab.fresh_screen is True
 
+    tmux_calls.clear()
+
+    def fake_new(socket_name: str, *args: str) -> tuple[int, str, str]:
+        tmux_calls.append((socket_name, *args))
+        if args[0] == "new-window":
+            return 0, "@2\n", ""
+        if args[0] == "list-windows":
+            return 0, "@1\t0\tbash\t\t\n@2\t1\tzsh\t\t\n", ""
+        return 0, "ok\n", ""
+
     tab.fresh_screen = False
-    with patch.object(Tmux, "new_window", return_value="@2"), patch.object(Tmux, "list_windows", return_value=[Window("@1", 0, "bash", "", State.IDLE), Window("@2", 1, "zsh", "", State.IDLE)]), patch.object(Tmux, "capture", return_value="ok"):
+    with patch.object(Tmux, "_run", side_effect=fake_new):
         bot_mod.on_message(bot, {"sender_id": 9, "subject": tab.topic, "content": "!new", "id": 7})
+    assert (bot_mod.TABS_SOCKET, "new-window", "-d", "-P", "-F", "#{window_id}") in tmux_calls
+    assert "@2" in bot.tabs
     assert "opened #**tabs-box>1 zsh \u00b7 @2**" in client.sent[-1]["content"]
+    assert client.reactions[-1] == {"message_id": 7, "emoji_name": bot_mod.OK_REACTION}
     assert tab.fresh_screen is True
 
+    def fake_new_fail(socket_name: str, *args: str) -> tuple[int, str, str]:
+        tmux_calls.append((socket_name, *args))
+        return 1, "@9\n", "can't find pane"
+
+    tmux_calls.clear()
+    with patch.object(Tmux, "_run", side_effect=fake_new_fail):
+        assert Tmux.new_window() is None
+    tmux_calls.clear()
     tab.fresh_screen = False
-    with patch.object(Tmux, "new_window", return_value=None):
+    with patch.object(Tmux, "_run", side_effect=fake_new_fail):
         bot_mod.on_message(bot, {"sender_id": 9, "subject": tab.topic, "content": "!new", "id": 8})
-    assert client.reactions[-1]["emoji_name"] == bot_mod.FAIL_REACTION
+    assert tmux_calls == [(bot_mod.TABS_SOCKET, "new-window", "-d", "-P", "-F", "#{window_id}")]
+    assert client.reactions[-1] == {"message_id": 8, "emoji_name": bot_mod.FAIL_REACTION}
     assert tab.fresh_screen is False
 
-    tmux_calls: list[tuple[str, ...]] = []
-
-    def fake_send(socket_name: str, *args: str) -> tuple[int, str, str]:
-        tmux_calls.append((socket_name, *args))
-        return 0, "", ""
-
+    tmux_calls.clear()
     tab.fresh_screen = False
-    with patch.object(Tmux, "_run", side_effect=fake_send):
+    with patch.object(Tmux, "_run", side_effect=fake_ok):
         bot_mod.on_message(bot, {"sender_id": 9, "subject": tab.topic, "content": "hello\r\nworld\nagain\rend", "id": 9})
     assert tmux_calls == [
         (bot_mod.TABS_SOCKET, "send-keys", "-t", "@1", "-l", "--", "hello world again end"),
         (bot_mod.TABS_SOCKET, "send-keys", "-t", "@1", "Enter"),
     ]
-    assert client.reactions[-1]["emoji_name"] == bot_mod.OK_REACTION
+    assert client.reactions[-1] == {"message_id": 9, "emoji_name": bot_mod.OK_REACTION}
     assert tab.fresh_screen is True
 
     tmux_calls.clear()
-
-    def fake_send_fail(socket_name: str, *args: str) -> tuple[int, str, str]:
-        tmux_calls.append((socket_name, *args))
-        return 1, "", "pane dead"
-
     tab.fresh_screen = False
-    with patch.object(Tmux, "_run", side_effect=fake_send_fail):
+    with patch.object(Tmux, "_run", side_effect=fake_fail):
         bot_mod.on_message(bot, {"sender_id": 9, "subject": tab.topic, "content": "hello", "id": 10})
     assert tmux_calls == [(bot_mod.TABS_SOCKET, "send-keys", "-t", "@1", "-l", "--", "hello")]
-    assert client.reactions[-1]["emoji_name"] == bot_mod.FAIL_REACTION
+    assert client.reactions[-1] == {"message_id": 10, "emoji_name": bot_mod.FAIL_REACTION}
     assert tab.fresh_screen is False
 
 
