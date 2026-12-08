@@ -44,7 +44,7 @@ source "$repo/tmux-tabs/tmux-tabs.sh"
 install_json_hooks() {
     tabs_install_json_hooks "$HOME/settings.json" claude \
         '[["SessionStart","startup|resume","SessionStart"],["Stop",null,"Stop"]]' \
-        "BASH_ENV=/test/tabs bash -c 'tabs_agent_hook" /old/tabs-agent-hook
+        "BASH_ENV=/test/tabs bash -c 'tabs_agent_hook"
 }
 
 # codex shim disables the daemon in tabs and preserves the pane environment
@@ -63,7 +63,7 @@ out=$(TMUX=/tmp/other,123,0 "$HOME/.local/bin/codex" 'hello world' 2>&1)
 [ "$out" = $'%7\nhello world' ]
 
 # invalid json and hook structures leave the original untouched
-for invalid in '{broken' '[]' '{"hooks":[]}' '{"hooks":{"Stop":{}}}'; do
+for invalid in '{broken' 'null' '[]' '{} {}' '{"hooks":[]}' '{"hooks":{"Stop":{}}}'; do
     printf '%s\n' "$invalid" >"$HOME/settings.json"
     cp "$HOME/settings.json" "$sandbox/original"
     if install_json_hooks 2>/dev/null; then exit 1; fi
@@ -84,17 +84,18 @@ out=$(install_json_hooks 2>&1)
 [ -z "$out" ]
 cmp "$sandbox/installed" "$HOME/settings.json"
 
-# legacy hooks are replaced while unrelated commands remain and backups stay intact
-printf '%s\n' '{"hooks":{"Stop":[{"hooks":[{"command":"/old/tabs-agent-hook claude Stop"},{"command":"true"}]}]}}' >"$HOME/settings.json"
-install_json_hooks
-jq -e '[.hooks.Stop[].hooks[].command] | length == 2 and index("true") != null and index("/old/tabs-agent-hook claude Stop") == null' "$HOME/settings.json" >/dev/null
-cmp "$sandbox/original" "$HOME/settings.json.before-tabs"
-
 # settings without a hooks key keep existing keys on install
 printf '{"theme":"dark"}\n' >"$HOME/settings.json"
 install_json_hooks
 jq -e '.theme == "dark" and (.hooks.Stop | length) == 1' "$HOME/settings.json" >/dev/null
 cmp "$sandbox/original" "$HOME/settings.json.before-tabs"
+
+# empty and whitespace-only settings files are treated as new and receive hooks
+for blank in '' $' \t\n'; do
+    printf '%s' "$blank" >"$HOME/settings.json"
+    install_json_hooks
+    jq -e '(.hooks.Stop | length) == 1 and .hooks.SessionStart[0].matcher == "startup|resume"' "$HOME/settings.json" >/dev/null
+done
 
 # full installation creates claude, codex, and pi hooks and is idempotent
 : >"$TMUX_CALLS"
@@ -103,20 +104,23 @@ jq -e '.hooks.SessionStart[0].hooks[0].command | contains("tabs_agent_hook claud
 jq -e '.hooks.Stop[0].hooks[0].command | contains("tabs_agent_hook codex Stop")' "$HOME/.codex/hooks.json" >/dev/null
 grep -Fq '["agent_settled", "Stop"]' "$PI_CODING_AGENT_DIR/extensions/tmux-tabs.js"
 [ ! -s "$TMUX_CALLS" ]
+cp "$HOME/.claude/settings.json" "$sandbox/claude-before"
+cp "$HOME/.codex/hooks.json" "$sandbox/codex-before"
+cp "$PI_CODING_AGENT_DIR/extensions/tmux-tabs.js" "$sandbox/pi-before"
 out=$(tabs_install_hooks 2>&1)
 [ -z "$out" ]
-
-# pi extension paths expand a literal tilde from the environment
-# shellcheck disable=SC2088
-PI_CODING_AGENT_DIR='~/custom-agent' tabs_install_pi_hooks "$repo/tmux-tabs/tmux-tabs.sh"
-[ -f "$HOME/custom-agent/extensions/tmux-tabs.js" ]
+cmp "$sandbox/claude-before" "$HOME/.claude/settings.json"
+cmp "$sandbox/codex-before" "$HOME/.codex/hooks.json"
+cmp "$sandbox/pi-before" "$PI_CODING_AGENT_DIR/extensions/tmux-tabs.js"
 
 # pi extension installation backs up an existing extension and is idempotent
 printf '// original\n' >"$PI_CODING_AGENT_DIR/extensions/tmux-tabs.js"
 tabs_install_pi_hooks "$repo/tmux-tabs/tmux-tabs.sh"
 grep -Fxq '// original' "$PI_CODING_AGENT_DIR/extensions/tmux-tabs.js.before-tabs"
+cp "$PI_CODING_AGENT_DIR/extensions/tmux-tabs.js" "$sandbox/pi-before"
 out=$(tabs_install_pi_hooks "$repo/tmux-tabs/tmux-tabs.sh" 2>&1)
 [ -z "$out" ]
+cmp "$sandbox/pi-before" "$PI_CODING_AGENT_DIR/extensions/tmux-tabs.js"
 
 # agent hooks do nothing outside the tabs server or without a pane
 : >"$TMUX_CALLS"
@@ -150,11 +154,9 @@ while read -r agent event state; do
     out=$(tabs_agent_hook "$agent" "$event" </dev/null 2>&1)
     [ "$out" = '{}' ]
     if [ "$state" = unset ]; then
-        grep -Fxq -- '-L tabs set-option -p -u -t %7 @tabs_agent' "$TMUX_CALLS"
-        grep -Fxq -- '-L tabs set-option -p -u -t %7 @tabs_state' "$TMUX_CALLS"
+        grep -Fxq -- '-L tabs set-option -p -u -t %7 @tabs_agent ; set-option -p -u -t %7 @tabs_state' "$TMUX_CALLS"
     else
-        grep -Fxq -- "-L tabs set-option -p -t %7 @tabs_agent $agent" "$TMUX_CALLS"
-        grep -Fxq -- "-L tabs set-option -p -t %7 @tabs_state $state" "$TMUX_CALLS"
+        grep -Fxq -- "-L tabs set-option -p -t %7 @tabs_agent $agent ; set-option -p -t %7 @tabs_state $state" "$TMUX_CALLS"
     fi
 done <<'EOF'
 pi SessionStart idle
@@ -174,8 +176,7 @@ EOF
 for agent in claude codex pi; do
     : >"$TMUX_CALLS"
     TMUX_STATES=$'working\nfeedback\nidle' tabs_agent_hook "$agent" Stop >/dev/null
-    grep -Fxq -- "-L tabs set-option -p -t %7 @tabs_agent $agent" "$TMUX_CALLS"
-    grep -Fxq -- '-L tabs set-option -p -t %7 @tabs_state feedback' "$TMUX_CALLS"
+    grep -Fxq -- "-L tabs set-option -p -t %7 @tabs_agent $agent ; set-option -p -t %7 @tabs_state feedback" "$TMUX_CALLS"
     grep -Fxq -- '-L tabs set-option -w -t @1 window-status-style bg=colour34,fg=colour232' "$TMUX_CALLS"
     grep -Fxq -- '-L tabs set-option -w -t @1 window-status-current-style bg=colour34,fg=colour232,bold' "$TMUX_CALLS"
 done
