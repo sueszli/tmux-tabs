@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
+real_tmux=$(command -v tmux || true)
+server="tabs-test-$$"
 sandbox=$(mktemp -d)
-trap 'rm -rf "$sandbox"' EXIT
+trap '[ -z "$real_tmux" ] || "$real_tmux" -L "$server" kill-server 2>/dev/null || true; rm -rf "$sandbox"' EXIT
 export HOME=$sandbox/home TMPDIR=$sandbox PI_CODING_AGENT_DIR=$sandbox/home/.pi/agent
-export TMUX=/tmp/test/tabs,123,0 TMUX_PANE=%7 TMUX_CALLS=$sandbox/tmux-calls TMUX_STATES=idle
+export TMUX=/tmp/test/tabs,123,0 TMUX_PANE=%7 TMUX_CALLS=$sandbox/tmux-calls
 unset BASH_ENV TMUX_PANE_VALID
 mkdir -p "$HOME" "$sandbox/bin"
 : >"$TMUX_CALLS"
@@ -17,13 +19,8 @@ printf '%s\n' "$*" >>"$TMUX_CALLS"
 case ${1:-} in
     display-message)
         [ "${TMUX_PANE_VALID:-1}" != 0 ] || exit 0
-        case ${!#} in
-            '#{pane_id}') printf '%s\n' "$TMUX_PANE" ;;
-            *) printf '@1\n' ;;
-        esac
+        printf '%s\n' "$TMUX_PANE"
         ;;
-    list-windows) printf '@1\n' ;;
-    list-panes) printf '%s\n' "$TMUX_STATES" ;;
     set-option | refresh-client) ;;
     *)
         printf 'unexpected tmux command: %s\n' "$*" >&2
@@ -129,6 +126,12 @@ out=$({
 } 2>&1)
 [ "$out" = '{}' ]
 [ ! -s "$TMUX_CALLS" ]
+out=$({
+    unset TMUX
+    tabs_agent_hook claude Stop
+} 2>&1)
+[ "$out" = '{}' ]
+[ ! -s "$TMUX_CALLS" ]
 
 # unknown agents and events are rejected before calling tmux
 : >"$TMUX_CALLS"
@@ -170,26 +173,51 @@ claude PreQuestion feedback
 pi SessionEnd unset
 EOF
 
-# feedback from any pane highlights its window
+# agent hooks update only pane options and refresh the client
 for agent in claude codex pi; do
     : >"$TMUX_CALLS"
-    TMUX_STATES=$'working\nfeedback\nidle' tabs_agent_hook "$agent" Stop >/dev/null
+    tabs_agent_hook "$agent" Stop >/dev/null
     grep -Fxq -- "-L tabs set-option -p -t %7 @tabs_agent $agent" "$TMUX_CALLS"
     grep -Fxq -- '-L tabs set-option -p -t %7 @tabs_state feedback' "$TMUX_CALLS"
-    grep -Fxq -- '-L tabs set-option -w -t @1 window-status-style bg=colour34,fg=colour232' "$TMUX_CALLS"
-    grep -Fxq -- '-L tabs set-option -w -t @1 window-status-current-style bg=colour34,fg=colour232,bold' "$TMUX_CALLS"
+    grep -Fxq -- '-L tabs refresh-client' "$TMUX_CALLS"
+    if grep -Eq 'window-status|status-style' "$TMUX_CALLS"; then exit 1; fi
 done
 
-# windows without feedback clear local styles
-: >"$TMUX_CALLS"
-tabs_agent_hook claude UserPromptSubmit >/dev/null
-grep -Fxq -- '-L tabs set-option -wu -t @1 window-status-current-style' "$TMUX_CALLS"
+# generated tmux config uses native tab formats and tab_label is removed
+if declare -F tab_label >/dev/null; then exit 1; fi
+cfg=$(tmux_config)
+grep -Fq 'set -g window-status-format ' <<<"$cfg"
+grep -Fq 'set -g window-status-current-format ' <<<"$cfg"
+if grep -Fq '#(' <<<"$cfg"; then exit 1; fi
+if grep -Fq 'tab_label' <<<"$cfg"; then exit 1; fi
 
-# refresh restores base styles and enumerates all windows
-: >"$TMUX_CALLS"
-out=$(tabs_agent_hook refresh 2>&1)
-[ "$out" = '{}' ]
-grep -Fxq -- '-L tabs set-option -g status-style bg=colour236,fg=colour245' "$TMUX_CALLS"
-grep -Fxq -- '-L tabs list-windows -a -F #{window_id}' "$TMUX_CALLS"
+[ -n "$real_tmux" ]
+tmux_config >"$sandbox/tmux.conf"
+rt() { env -u TMUX -u TMUX_PANE "$real_tmux" -L "$server" "$@"; }
+rt -f "$sandbox/tmux.conf" new-session -d sleep 60
+p0=$(rt display-message -p '#{pane_id}')
+cmd=$(rt display-message -p -t "$p0" '#{pane_current_command}')
+[ -n "$cmd" ]
+[ "$(rt display-message -p -t "$p0" '#{T:window-status-format}')" = " • $cmd " ]
+[ "$(rt display-message -p -t "$p0" '#{T:window-status-current-format}')" = " • $cmd " ]
+rt set-option -p -t "$p0" @tabs_agent claude
+rt set-option -p -t "$p0" @tabs_state idle
+[ "$(rt display-message -p -t "$p0" '#{T:window-status-format}')" = ' • claude ' ]
+[ "$(rt display-message -p -t "$p0" '#{T:window-status-current-format}')" = ' • claude ' ]
+p1=$(rt split-window -d -P -F '#{pane_id}' -t "$p0" sleep 60)
+rt set-option -p -t "$p1" @tabs_state idle
+[ "$(rt display-message -p -t "$p0" '#{T:window-status-format}')" = ' • claude ' ]
+[ "$(rt display-message -p -t "$p0" '#{T:window-status-current-format}')" = ' • claude ' ]
+rt set-option -p -t "$p1" @tabs_state feedback
+[ "$(rt display-message -p -t "$p0" '#{T:window-status-format}')" = '#[none,bg=colour34,fg=colour232] • claude ' ]
+[ "$(rt display-message -p -t "$p0" '#{T:window-status-current-format}')" = '#[bg=colour34,fg=colour232] • claude ' ]
+rt set-option -p -t "$p1" @tabs_state idle
+rt set-option -p -t "$p0" @tabs_state working
+for opt in window-status-format window-status-current-format; do
+    fmt=$(rt show-option -gv "$opt")
+    grep -Fq '%S' <<<"$fmt"
+    [ "$(rt display-message -p -t "$p0" "${fmt//%S/02}")" = ' • claude ' ]
+    [ "$(rt display-message -p -t "$p0" "${fmt//%S/03}")" = '   claude ' ]
+done
 
 printf 'tabs tests passed\n'

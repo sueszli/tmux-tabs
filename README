@@ -28,7 +28,7 @@ update with:
 $ curl -fsSL https://raw.githubusercontent.com/sueszli/tmux-tabs/master/tmux-tabs/update.sh | bash
 
 
-works on mac and linux with bash, curl and tmux 3.0 or newer.
+works on mac and linux with bash, curl and tmux 3.3 or newer.
 
 make sure `~/.local/bin` is on your path, then run `tabs`.
 to use `tabs` when you type `tmux`, add `alias tmux=tabs` to your shell config.
