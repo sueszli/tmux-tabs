@@ -16,12 +16,12 @@
 #    and run: chmod 600 "${XDG_CONFIG_HOME:-$HOME/.config}/zulip-tabs/zuliprc"
 # 5. run ./zulip-bot/zulip_bot.py (foreground), --start (detached), or --stop
 
-import logging
 import os
 import re
 import socket
 import stat
 import subprocess
+import sys
 import time
 from collections import deque
 from collections.abc import Iterator
@@ -39,39 +39,18 @@ import zulip
 # ===----------------------------------------------------------------------=== #
 
 
-TABS_SOCKET = "tabs"
-BOT_SOCKET = "zulip-tabs"
-BOT_SESSION = "bot"
-TMUX_TIMEOUT = 5.0
 POLL_INTERVAL = 2.0
 EDIT_INTERVAL = 3.0
 RENAME_INTERVAL = 30.0
-RATE_WINDOW = 60.0
-# zulip cloud allows ~200 reqs/min, stay at or below 2/s
-MAX_REQS_PER_MIN = 120
-SCREEN_LINES = 40
-# zulip allows 10000 chars, capped at 2000 so screens stay readable on a phone
-MAX_MSG_LEN = 2000
-# zulip enforces a 60-char topic limit
-MAX_TOPIC_LEN = 60
-WINDOW_FORMAT = "#{window_id}\t#{window_index}\t#{pane_current_command}\t#{@tabs_agent}\t#{@tabs_state}"
-TOPIC_SEP = " \u00b7 "
 RESOLVED_PREFIX = "\u2714 "
-TOPIC_RE = re.compile(r"^.+ \u00b7 (@\d+)$")
 OK_REACTION = "check"
 FAIL_REACTION = "cross_mark"
-HELP_TEXT = "!keys K1 K2 ... - send tmux keys\n!new - open a new tmux window\n!close - close this tmux window\n!help - show this help"
-
-log = logging.getLogger("zulip-bot")
 
 
 class State(StrEnum):
     IDLE = "idle"
     WORKING = "working"
     FEEDBACK = "feedback"
-
-
-STATE_LABELS = {State.FEEDBACK: "waiting for you", State.WORKING: "working", State.IDLE: "idle"}
 
 
 @dataclass(frozen=True)
@@ -107,11 +86,15 @@ def short_host() -> str:
 
 
 class Tmux:
+    TABS_SOCKET = "tabs"
+    BOT_SOCKET = "zulip-tabs"
+    BOT_SESSION = "bot"
+
     @staticmethod
     def _run(socket_name: str, *args: str) -> tuple[int, str, str]:
         # spawn tmux synchronously without a shell because the zulip client is synchronous
         try:
-            res = subprocess.run(["tmux", "-L", socket_name, *args], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=TMUX_TIMEOUT)
+            res = subprocess.run(["tmux", "-L", socket_name, *args], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5.0)
         except subprocess.TimeoutExpired:
             return -1, "", "tmux timed out"
         return res.returncode, res.stdout, res.stderr
@@ -119,7 +102,7 @@ class Tmux:
     @staticmethod
     def list_windows() -> list[Window] | None:
         # query live tmux windows in index order
-        rc, out, _ = Tmux._run(TABS_SOCKET, "list-windows", "-F", WINDOW_FORMAT)
+        rc, out, _ = Tmux._run(Tmux.TABS_SOCKET, "list-windows", "-F", "#{window_id}\t#{window_index}\t#{pane_current_command}\t#{@tabs_agent}\t#{@tabs_state}")
         if rc != 0:
             return None
         states = {s.value: s for s in State}
@@ -131,47 +114,47 @@ class Tmux:
 
     @staticmethod
     def capture(window_id: str) -> str | None:
-        rc, raw, _ = Tmux._run(TABS_SOCKET, "capture-pane", "-p", "-J", "-t", window_id)
+        rc, raw, _ = Tmux._run(Tmux.TABS_SOCKET, "capture-pane", "-p", "-J", "-t", window_id)
         return raw if rc == 0 else None
 
     @staticmethod
     def send_text(window_id: str, text: str) -> str | None:
         # flatten newlines into spaces, send literal text, then press enter
         line = text.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
-        rc, _, err = Tmux._run(TABS_SOCKET, "send-keys", "-t", window_id, "-l", "--", line)
+        rc, _, err = Tmux._run(Tmux.TABS_SOCKET, "send-keys", "-t", window_id, "-l", "--", line)
         if rc != 0:
             return err.strip()
-        rc, _, err = Tmux._run(TABS_SOCKET, "send-keys", "-t", window_id, "Enter")
+        rc, _, err = Tmux._run(Tmux.TABS_SOCKET, "send-keys", "-t", window_id, "Enter")
         return None if rc == 0 else err.strip()
 
     @staticmethod
     def send_keys(window_id: str, keys: list[str]) -> str | None:
-        rc, _, err = Tmux._run(TABS_SOCKET, "send-keys", "-t", window_id, "--", *keys)
+        rc, _, err = Tmux._run(Tmux.TABS_SOCKET, "send-keys", "-t", window_id, "--", *keys)
         return None if rc == 0 else err.strip()
 
     @staticmethod
     def new_window() -> str | None:
-        rc, out, _ = Tmux._run(TABS_SOCKET, "new-window", "-d", "-P", "-F", "#{window_id}")
+        rc, out, _ = Tmux._run(Tmux.TABS_SOCKET, "new-window", "-d", "-P", "-F", "#{window_id}")
         return out.strip() if rc == 0 else None
 
     @staticmethod
     def kill_window(window_id: str) -> str | None:
-        rc, _, err = Tmux._run(TABS_SOCKET, "kill-window", "-t", window_id)
+        rc, _, err = Tmux._run(Tmux.TABS_SOCKET, "kill-window", "-t", window_id)
         return None if rc == 0 else err.strip()
 
     @staticmethod
     def bot_running() -> bool:
-        rc, _, _ = Tmux._run(BOT_SOCKET, "has-session", "-t", BOT_SESSION)
+        rc, _, _ = Tmux._run(Tmux.BOT_SOCKET, "has-session", "-t", Tmux.BOT_SESSION)
         return rc == 0
 
     @staticmethod
     def start_bot(script: Path) -> str | None:
-        rc, _, err = Tmux._run(BOT_SOCKET, "new-session", "-d", "-s", BOT_SESSION, "--", str(script))
+        rc, _, err = Tmux._run(Tmux.BOT_SOCKET, "new-session", "-d", "-s", Tmux.BOT_SESSION, "--", str(script))
         return None if rc == 0 else err.strip()
 
     @staticmethod
     def stop_bot() -> str | None:
-        rc, _, err = Tmux._run(BOT_SOCKET, "kill-session", "-t", BOT_SESSION)
+        rc, _, err = Tmux._run(Tmux.BOT_SOCKET, "kill-session", "-t", Tmux.BOT_SESSION)
         return None if rc == 0 else err.strip()
 
 
@@ -181,14 +164,20 @@ class Tmux:
 
 
 class Screen:
+    # zulip allows 10000 chars, capped at 2000 so screens stay readable on a phone
+    MAX_MSG_LEN = 2000
+    TOPIC_SEP = " \u00b7 "
+    STATE_LABELS = {State.FEEDBACK: "waiting for you", State.WORKING: "working", State.IDLE: "idle"}
+
     @staticmethod
     def topic_name(window: Window) -> str:
         # normalize agent or command and leave room for window suffix and resolved prefix
         raw = window.agent or window.command or "shell"
         clean = re.sub(r"[^a-z0-9-]+", "-", raw.lower()).strip("-") or "tab"
         prefix = f"{window.index} "
-        suffix = f"{TOPIC_SEP}{window.window_id}"
-        room = MAX_TOPIC_LEN - len(RESOLVED_PREFIX) - len(prefix) - len(suffix)
+        suffix = f"{Screen.TOPIC_SEP}{window.window_id}"
+        # zulip enforces a 60-char topic limit
+        room = 60 - len(RESOLVED_PREFIX) - len(prefix) - len(suffix)
         assert room > 0, "topic suffix exceeds topic limit"
         label = clean[:room].rstrip("-") or "tab"
         return f"{prefix}{label}{suffix}"
@@ -199,7 +188,7 @@ class Screen:
         text = (topic or "").strip()
         if text.startswith("\u2714"):
             return None
-        m = TOPIC_RE.match(text)
+        m = re.match(r"^.+ \u00b7 (@\d+)$", text)
         return m.group(1) if m else None
 
     @staticmethod
@@ -208,12 +197,12 @@ class Screen:
         lines = raw.splitlines()
         while lines and not lines[-1].strip():
             lines.pop()
-        lines = [line.replace("```", "``\u200b`") for line in lines[-SCREEN_LINES:]]
-        base = f"{STATE_LABELS[window.state]}{TOPIC_SEP}{window.agent or 'shell'}"
+        lines = [line.replace("```", "``\u200b`") for line in lines[-40:]]
+        base = f"{Screen.STATE_LABELS[window.state]}{Screen.TOPIC_SEP}{window.agent or 'shell'}"
         header = f"@**|{mention_owner_id}** {base}" if mention_owner_id is not None else base
         prefix = f"{header}\n```\n"
         suffix = "\n```"
-        budget = MAX_MSG_LEN - len(prefix) - len(suffix)
+        budget = Screen.MAX_MSG_LEN - len(prefix) - len(suffix)
         assert budget > 0, "screen header exceeds message limit"
         kept: list[str] = []
         used = 0
@@ -227,7 +216,7 @@ class Screen:
             used += extra
         body = "\n".join(reversed(kept)) or " "
         content = f"{prefix}{body}{suffix}"
-        assert len(content) <= MAX_MSG_LEN, "screen exceeds message limit"
+        assert len(content) <= Screen.MAX_MSG_LEN, "screen exceeds message limit"
         return content
 
 
@@ -251,7 +240,7 @@ class Bot:
         self.req_times: deque[float] = deque()
 
     def _prune_rate(self, now: float) -> None:
-        cutoff = now - RATE_WINDOW
+        cutoff = now - 60.0
         while self.req_times and self.req_times[0] <= cutoff:
             self.req_times.popleft()
 
@@ -262,14 +251,15 @@ class Bot:
 
     def _over_budget(self, now: float) -> bool:
         self._prune_rate(now)
-        return len(self.req_times) >= MAX_REQS_PER_MIN
+        # zulip cloud allows ~200 reqs/min, stay at or below 2/s
+        return len(self.req_times) >= 120
 
     def _post_screen(self, tab: Tab, window: Window, content: str, mention: bool, now: float) -> None:
         # send a new screen message at the bottom of the topic, clearing fresh_screen only on success
         self._record_req()
         res = self.client.send_message({"type": "stream", "to": self.stream_name, "topic": tab.topic, "content": content})
         if res.get("result") != "success":
-            log.warning("failed to send screen for %s: %s", tab.window_id, res.get("msg", res))
+            print(f"failed to send screen for {tab.window_id}: {res.get('msg', res)}", file=sys.stderr)
             return
         tab.screen_msg_id = int(res["id"])
         tab.last_content = content
@@ -283,7 +273,7 @@ class Bot:
         self._record_req()
         res = self.client.register(event_types=["message"], narrow=[["stream", self.stream_name]], apply_markdown=False)
         if res.get("result") != "success":
-            log.warning("failed to register event queue: %s", res.get("msg", res))
+            print(f"failed to register event queue: {res.get('msg', res)}", file=sys.stderr)
             self.queue_id = None
             return False
         self.queue_id = str(res["queue_id"])
@@ -298,7 +288,7 @@ class Bot:
         res = self.client.update_message({"message_id": msg_id, "topic": f"{RESOLVED_PREFIX}{topic}", "propagate_mode": "change_all"})
         if res.get("result") == "success":
             return True
-        log.warning("failed to resolve topic %s: %s", topic, res.get("msg", res))
+        print(f"failed to resolve topic {topic}: {res.get('msg', res)}", file=sys.stderr)
         return False
 
     def ensure_stream(self) -> int | None:
@@ -308,18 +298,18 @@ class Bot:
         self._record_req()
         sub_res = self.client.add_subscriptions(streams=[{"name": self.stream_name}], principals=[self.bot_id, self.owner_id], invite_only=True)
         if sub_res.get("result") != "success":
-            log.warning("add_subscriptions failed for %s: %s", self.stream_name, sub_res.get("msg", sub_res))
+            print(f"add_subscriptions failed for {self.stream_name}: {sub_res.get('msg', sub_res)}", file=sys.stderr)
             return None
         self._record_req()
         id_res = self.client.get_stream_id(self.stream_name)
         if id_res.get("result") != "success":
-            log.warning("get_stream_id failed for %s: %s", self.stream_name, id_res.get("msg", id_res))
+            print(f"get_stream_id failed for {self.stream_name}: {id_res.get('msg', id_res)}", file=sys.stderr)
             return None
         stream_id = int(id_res["stream_id"])
         self._record_req()
         topics_res = self.client.get_stream_topics(stream_id)
         if topics_res.get("result") != "success":
-            log.warning("get_stream_topics failed: %s", topics_res.get("msg", topics_res))
+            print(f"get_stream_topics failed: {topics_res.get('msg', topics_res)}", file=sys.stderr)
             return None
         tabs: dict[str, Tab] = {}
         dups: list[tuple[str, int]] = []
@@ -344,13 +334,13 @@ class Bot:
         self._record_req()
         res = self.client.add_reaction({"message_id": msg_id, "emoji_name": emoji})
         if res.get("result") != "success":
-            log.warning("failed to react with %s: %s", emoji, res.get("msg", res))
+            print(f"failed to react with {emoji}: {res.get('msg', res)}", file=sys.stderr)
 
     def reply(self, topic: str, content: str) -> None:
         self._record_req()
         res = self.client.send_message({"type": "stream", "to": self.stream_name, "topic": topic, "content": content})
         if res.get("result") != "success":
-            log.warning("failed to reply in %s: %s", topic, res.get("msg", res))
+            print(f"failed to reply in {topic}: {res.get('msg', res)}", file=sys.stderr)
 
     def sync_rename(self, tab: Tab, window: Window, now: float) -> None:
         # rename a topic at most once per thirty seconds, throttling even on failure
@@ -366,7 +356,7 @@ class Bot:
         if res.get("result") == "success":
             tab.topic = pending
         else:
-            log.warning("failed to rename %s: %s", tab.window_id, res.get("msg", res))
+            print(f"failed to rename {tab.window_id}: {res.get('msg', res)}", file=sys.stderr)
 
     def sync_screen(self, tab: Tab, window: Window, raw: str, now: float) -> None:
         # post a fresh screen or edit the current one, falling back without mention on edit failure
@@ -388,7 +378,7 @@ class Bot:
             tab.last_content = content
             tab.screen_mentioned = mention
             return
-        log.warning("edit failed for %s: %s", tab.window_id, res.get("msg", res))
+        print(f"edit failed for {tab.window_id}: {res.get('msg', res)}", file=sys.stderr)
         if res.get("code") == "RATE_LIMIT_HIT" or self._over_budget(now):
             return
         fallback = Screen.format_screen(window, raw, None) if mention else content
@@ -404,11 +394,11 @@ class Bot:
         res = self.client.call_endpoint(url="events", method="GET", request={"queue_id": self.queue_id, "last_event_id": self.last_event_id, "dont_block": True}, longpolling=False)
         if res.get("result") != "success":
             if res.get("code") == "BAD_EVENT_QUEUE_ID":
-                log.info("event queue expired, re-registering")
+                print("event queue expired, re-registering")
                 self.queue_id = None
                 self._register_queue()
             else:
-                log.warning("get_events failed: %s", res.get("msg", res))
+                print(f"get_events failed: {res.get('msg', res)}", file=sys.stderr)
             return
         for event in res.get("events", []):
             self.last_event_id = max(self.last_event_id, int(event["id"]))
@@ -434,7 +424,7 @@ def reconcile_once(bot: Bot) -> None:
     windows = Tmux.list_windows()
     if windows is None:
         if not bot.tabs_unreachable:
-            log.warning("tmux tabs server is not running, keeping topics")
+            print("tmux tabs server is not running, keeping topics", file=sys.stderr)
             bot.tabs_unreachable = True
         return
     bot.tabs_unreachable = False
@@ -471,7 +461,7 @@ def handle_command(bot: Bot, msg_id: int, content: str, tab: Tab) -> None:
                 return
             err = Tmux.send_keys(tab.window_id, args)
             if err is not None:
-                log.warning("send-keys failed for %s: %s", tab.window_id, err)
+                print(f"send-keys failed for {tab.window_id}: {err}", file=sys.stderr)
                 bot.react(msg_id, FAIL_REACTION)
                 return
             bot.react(msg_id, OK_REACTION)
@@ -479,7 +469,7 @@ def handle_command(bot: Bot, msg_id: int, content: str, tab: Tab) -> None:
         case "!new":
             new_wid = Tmux.new_window()
             if new_wid is None:
-                log.warning("new-window failed")
+                print("new-window failed", file=sys.stderr)
                 bot.react(msg_id, FAIL_REACTION)
                 return
             reconcile_once(bot)
@@ -491,7 +481,7 @@ def handle_command(bot: Bot, msg_id: int, content: str, tab: Tab) -> None:
         case "!close":
             err = Tmux.kill_window(tab.window_id)
             if err is not None:
-                log.warning("kill-window failed for %s: %s", tab.window_id, err)
+                print(f"kill-window failed for {tab.window_id}: {err}", file=sys.stderr)
                 bot.react(msg_id, FAIL_REACTION)
                 return
             bot.react(msg_id, OK_REACTION)
@@ -502,7 +492,7 @@ def handle_command(bot: Bot, msg_id: int, content: str, tab: Tab) -> None:
             if bot.resolve_topic(tab.topic, tab.screen_msg_id):
                 bot.tabs.pop(tab.window_id, None)
         case "!help":
-            bot.reply(tab.topic, HELP_TEXT)
+            bot.reply(tab.topic, "!keys K1 K2 ... - send tmux keys\n!new - open a new tmux window\n!close - close this tmux window\n!help - show this help")
             bot.react(msg_id, OK_REACTION)
             tab.fresh_screen = True
         case _:
@@ -526,7 +516,7 @@ def on_message(bot: Bot, message: dict[str, Any]) -> None:
         return
     err = Tmux.send_text(tab.window_id, content)
     if err is not None:
-        log.warning("text send failed for %s: %s", tab.window_id, err)
+        print(f"text send failed for {tab.window_id}: {err}", file=sys.stderr)
         bot.react(msg_id, FAIL_REACTION)
         return
     bot.react(msg_id, OK_REACTION)
@@ -535,17 +525,17 @@ def on_message(bot: Bot, message: dict[str, Any]) -> None:
 
 def run_loop(bot: Bot) -> None:
     # poll tmux and zulip events in one plain synchronous loop
-    log.info("starting zulip-bot on %s (stream %s)", bot.host, bot.stream_name)
+    print(f"starting zulip-bot on {bot.host} (stream {bot.stream_name})")
     while True:
         try:
             reconcile_once(bot)
             for message in bot.poll_events():
                 on_message(bot, message)
         except KeyboardInterrupt:
-            log.info("stopping zulip-bot")
+            print("stopping zulip-bot")
             return
         except Exception as exc:
-            log.exception("unexpected error during loop: %s", exc)
+            print(f"unexpected error during loop: {exc}", file=sys.stderr)
         time.sleep(POLL_INTERVAL)
 
 
@@ -577,17 +567,17 @@ def load_identity() -> tuple[Any, int, int] | None:
             err = None if user_ok else (f"get_profile failed: {profile.get('msg', profile)}" if not profile_ok else f"get_user_by_id failed: {user_res.get('msg', user_res) if user_res else None}")
             ready = user_ok
         except KeyboardInterrupt:
-            log.info("stopping zulip-bot")
+            print("stopping zulip-bot")
             return None
         except Exception as exc:
             err = f"startup lookup failed: {exc}"
         if ready:
             break
-        log.warning("%s", err)
+        print(err, file=sys.stderr)
         try:
             time.sleep(POLL_INTERVAL)
         except KeyboardInterrupt:
-            log.info("stopping zulip-bot")
+            print("stopping zulip-bot")
             return None
     assert owner_id is not None, "bot has no owner"
     return client, bot_id, owner_id
@@ -612,7 +602,6 @@ def main(*, start: bool = False, stop: bool = False) -> None:
         assert err is None, f"failed to stop bot: {err}"
         print(f"stopped ({short_host()})")
         return
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     identity = load_identity()
     if identity is None:
         return

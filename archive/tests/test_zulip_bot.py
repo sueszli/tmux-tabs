@@ -103,7 +103,7 @@ def test_topic_naming_and_parsing() -> None:
 
     long_w = Window("@9999", 12, "zsh", "a" * 120, State.WORKING)
     long_topic = Screen.topic_name(long_w)
-    assert len(bot_mod.RESOLVED_PREFIX + long_topic) <= bot_mod.MAX_TOPIC_LEN
+    assert len(bot_mod.RESOLVED_PREFIX + long_topic) <= 60
     assert Screen.parse_topic(long_topic) == "@9999"
 
     fallback_w = Window("@1", 0, "", "", State.IDLE)
@@ -118,13 +118,13 @@ def test_screen_formatting() -> None:
     assert out.endswith("``\u200b`fence``\u200b`\n```")
     assert "line 0" not in out
     assert "line 49" in out
-    assert len(out) <= bot_mod.MAX_MSG_LEN
+    assert len(out) <= Screen.MAX_MSG_LEN
 
     no_mention = Screen.format_screen(Window("@1", 1, "bash", "", State.IDLE), "", None)
     assert no_mention == "idle \u00b7 shell\n```\n \n```"
 
     huge = Screen.format_screen(Window("@1", 1, "bash", "pi", State.WORKING), "a" * 4000 + "z", None)
-    assert len(huge) <= bot_mod.MAX_MSG_LEN
+    assert len(huge) <= Screen.MAX_MSG_LEN
     assert huge.endswith("z\n```")
 
 
@@ -197,7 +197,7 @@ def test_load_identity_retries_transient_and_malformed(tmp_path: Path, monkeypat
     assert sleep_mock.call_count == 6
 
 
-def test_load_identity_missing_owner_and_interrupt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_load_identity_missing_owner_and_interrupt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     cfg_dir = tmp_path / "zulip-tabs"
     cfg_dir.mkdir()
@@ -216,12 +216,15 @@ def test_load_identity_missing_owner_and_interrupt(tmp_path: Path, monkeypatch: 
     interrupt.get_profile.side_effect = KeyboardInterrupt()
     with patch.object(bot_mod.zulip, "Client", return_value=interrupt), patch.object(bot_mod.time, "sleep", side_effect=KeyboardInterrupt()):
         assert bot_mod.load_identity() is None
+    assert "stopping zulip-bot" in capsys.readouterr().out
 
     retry_err = Mock()
     retry_err.get_profile.return_value = {"result": "error", "msg": "busy"}
-    with patch.object(bot_mod.zulip, "Client", return_value=retry_err), patch.object(bot_mod.time, "sleep", side_effect=KeyboardInterrupt()), patch.object(bot_mod.log, "info") as info_mock:
+    with patch.object(bot_mod.zulip, "Client", return_value=retry_err), patch.object(bot_mod.time, "sleep", side_effect=KeyboardInterrupt()):
         assert bot_mod.load_identity() is None
-    info_mock.assert_called_with("stopping zulip-bot")
+    captured = capsys.readouterr()
+    assert "get_profile failed: busy" in captured.err
+    assert "stopping zulip-bot" in captured.out
 
 
 def test_ensure_stream_atomic_and_restart_reuse_max_id(bot: Bot, client: FakeClient) -> None:
@@ -387,7 +390,7 @@ def test_poll_events_generator(bot: Bot, client: FakeClient) -> None:
 def test_rate_limiter_blocks_and_recovers(bot: Bot, client: FakeClient) -> None:
     bot.req_times.clear()
     with patch.object(bot_mod.time, "monotonic", return_value=100.0):
-        for _ in range(bot_mod.MAX_REQS_PER_MIN):
+        for _ in range(120):
             bot._record_req()
     win = Window("@1", 0, "bash", "", State.IDLE)
     fresh_tab = Tab(window_id="@1", topic="0 bash \u00b7 @1")
@@ -414,7 +417,7 @@ def test_command_dispatch_and_text_input(bot: Bot, client: FakeClient) -> None:
 
     tab.fresh_screen = False
     bot_mod.on_message(bot, {"sender_id": 9, "subject": tab.topic, "content": "!help", "id": 2})
-    assert client.sent[-1]["content"] == bot_mod.HELP_TEXT
+    assert client.sent[-1]["content"] == "!keys K1 K2 ... - send tmux keys\n!new - open a new tmux window\n!close - close this tmux window\n!help - show this help"
     assert client.reactions[-1] == {"message_id": 2, "emoji_name": bot_mod.OK_REACTION}
     assert tab.fresh_screen is True
 
@@ -433,7 +436,7 @@ def test_command_dispatch_and_text_input(bot: Bot, client: FakeClient) -> None:
     tab.fresh_screen = False
     with patch.object(Tmux, "_run", side_effect=fake_ok):
         bot_mod.on_message(bot, {"sender_id": 9, "subject": tab.topic, "content": "!keys C-c Enter", "id": 4})
-    assert tmux_calls == [(bot_mod.TABS_SOCKET, "send-keys", "-t", "@1", "--", "C-c", "Enter")]
+    assert tmux_calls == [(Tmux.TABS_SOCKET, "send-keys", "-t", "@1", "--", "C-c", "Enter")]
     assert client.reactions[-1] == {"message_id": 4, "emoji_name": bot_mod.OK_REACTION}
     assert tab.fresh_screen is True
 
@@ -446,7 +449,7 @@ def test_command_dispatch_and_text_input(bot: Bot, client: FakeClient) -> None:
     tab.fresh_screen = False
     with patch.object(Tmux, "_run", side_effect=fake_fail):
         bot_mod.on_message(bot, {"sender_id": 9, "subject": tab.topic, "content": "!keys C-c", "id": 5})
-    assert tmux_calls == [(bot_mod.TABS_SOCKET, "send-keys", "-t", "@1", "--", "C-c")]
+    assert tmux_calls == [(Tmux.TABS_SOCKET, "send-keys", "-t", "@1", "--", "C-c")]
     assert client.reactions[-1] == {"message_id": 5, "emoji_name": bot_mod.FAIL_REACTION}
     assert tab.fresh_screen is False
 
@@ -469,7 +472,7 @@ def test_command_dispatch_and_text_input(bot: Bot, client: FakeClient) -> None:
     tab.fresh_screen = False
     with patch.object(Tmux, "_run", side_effect=fake_new):
         bot_mod.on_message(bot, {"sender_id": 9, "subject": tab.topic, "content": "!new", "id": 7})
-    assert (bot_mod.TABS_SOCKET, "new-window", "-d", "-P", "-F", "#{window_id}") in tmux_calls
+    assert (Tmux.TABS_SOCKET, "new-window", "-d", "-P", "-F", "#{window_id}") in tmux_calls
     assert "@2" in bot.tabs
     assert "opened #**tabs-box>1 zsh \u00b7 @2**" in client.sent[-1]["content"]
     assert client.reactions[-1] == {"message_id": 7, "emoji_name": bot_mod.OK_REACTION}
@@ -486,7 +489,7 @@ def test_command_dispatch_and_text_input(bot: Bot, client: FakeClient) -> None:
     tab.fresh_screen = False
     with patch.object(Tmux, "_run", side_effect=fake_new_fail):
         bot_mod.on_message(bot, {"sender_id": 9, "subject": tab.topic, "content": "!new", "id": 8})
-    assert tmux_calls == [(bot_mod.TABS_SOCKET, "new-window", "-d", "-P", "-F", "#{window_id}")]
+    assert tmux_calls == [(Tmux.TABS_SOCKET, "new-window", "-d", "-P", "-F", "#{window_id}")]
     assert client.reactions[-1] == {"message_id": 8, "emoji_name": bot_mod.FAIL_REACTION}
     assert tab.fresh_screen is False
 
@@ -495,8 +498,8 @@ def test_command_dispatch_and_text_input(bot: Bot, client: FakeClient) -> None:
     with patch.object(Tmux, "_run", side_effect=fake_ok):
         bot_mod.on_message(bot, {"sender_id": 9, "subject": tab.topic, "content": "hello\r\nworld\nagain\rend", "id": 9})
     assert tmux_calls == [
-        (bot_mod.TABS_SOCKET, "send-keys", "-t", "@1", "-l", "--", "hello world again end"),
-        (bot_mod.TABS_SOCKET, "send-keys", "-t", "@1", "Enter"),
+        (Tmux.TABS_SOCKET, "send-keys", "-t", "@1", "-l", "--", "hello world again end"),
+        (Tmux.TABS_SOCKET, "send-keys", "-t", "@1", "Enter"),
     ]
     assert client.reactions[-1] == {"message_id": 9, "emoji_name": bot_mod.OK_REACTION}
     assert tab.fresh_screen is True
@@ -505,7 +508,7 @@ def test_command_dispatch_and_text_input(bot: Bot, client: FakeClient) -> None:
     tab.fresh_screen = False
     with patch.object(Tmux, "_run", side_effect=fake_fail):
         bot_mod.on_message(bot, {"sender_id": 9, "subject": tab.topic, "content": "hello", "id": 10})
-    assert tmux_calls == [(bot_mod.TABS_SOCKET, "send-keys", "-t", "@1", "-l", "--", "hello")]
+    assert tmux_calls == [(Tmux.TABS_SOCKET, "send-keys", "-t", "@1", "-l", "--", "hello")]
     assert client.reactions[-1] == {"message_id": 10, "emoji_name": bot_mod.FAIL_REACTION}
     assert tab.fresh_screen is False
 
@@ -525,8 +528,8 @@ def test_cli_flags() -> None:
     with patch.object(Tmux, "_run", side_effect=fake_start_new):
         tyro.cli(bot_mod.main, args=["--start"])
     assert calls == [
-        (bot_mod.BOT_SOCKET, "has-session", "-t", bot_mod.BOT_SESSION),
-        (bot_mod.BOT_SOCKET, "new-session", "-d", "-s", bot_mod.BOT_SESSION, "--", str(SCRIPT_PATH)),
+        (Tmux.BOT_SOCKET, "has-session", "-t", Tmux.BOT_SESSION),
+        (Tmux.BOT_SOCKET, "new-session", "-d", "-s", Tmux.BOT_SESSION, "--", str(SCRIPT_PATH)),
     ]
 
     calls.clear()
@@ -537,20 +540,20 @@ def test_cli_flags() -> None:
 
     with patch.object(Tmux, "_run", side_effect=fake_already_running):
         tyro.cli(bot_mod.main, args=["--start"])
-    assert calls == [(bot_mod.BOT_SOCKET, "has-session", "-t", bot_mod.BOT_SESSION)]
+    assert calls == [(Tmux.BOT_SOCKET, "has-session", "-t", Tmux.BOT_SESSION)]
 
     calls.clear()
     with patch.object(Tmux, "_run", side_effect=fake_already_running):
         tyro.cli(bot_mod.main, args=["--stop"])
     assert calls == [
-        (bot_mod.BOT_SOCKET, "has-session", "-t", bot_mod.BOT_SESSION),
-        (bot_mod.BOT_SOCKET, "kill-session", "-t", bot_mod.BOT_SESSION),
+        (Tmux.BOT_SOCKET, "has-session", "-t", Tmux.BOT_SESSION),
+        (Tmux.BOT_SOCKET, "kill-session", "-t", Tmux.BOT_SESSION),
     ]
 
     calls.clear()
     with patch.object(Tmux, "_run", side_effect=fake_start_new):
         tyro.cli(bot_mod.main, args=["--stop"])
-    assert calls == [(bot_mod.BOT_SOCKET, "has-session", "-t", bot_mod.BOT_SESSION)]
+    assert calls == [(Tmux.BOT_SOCKET, "has-session", "-t", Tmux.BOT_SESSION)]
 
     ran = {"called": False}
     with patch.object(bot_mod, "load_identity", return_value=(FakeClient(), 1, 9)), patch.object(bot_mod, "run_loop", side_effect=lambda bot: ran.__setitem__("called", True)):
